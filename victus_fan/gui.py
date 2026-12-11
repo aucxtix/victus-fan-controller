@@ -446,3 +446,796 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
         return False
 
 
+class FanControlWindow(Gtk.Window):
+    """Compact, accessible GTK3 Control Center window."""
+
+    def __init__(
+        self,
+        config: Optional[FanConfig] = None,
+        controller: Optional[HardwareController] = None,
+        curve_engine: Optional[SmartCurveEngine] = None,
+        on_config_changed: Optional[Callable[[FanConfig], None]] = None,
+        embedded_in_tray: bool = False,
+        on_quit_requested: Optional[Callable[[], None]] = None,
+    ) -> None:
+        super().__init__(title=APP_NAME)
+        self.set_default_size(550, 520)
+        self.set_position(Gtk.WindowPosition.CENTER)
+        self.set_icon_name("sensors-fan-symbolic")
+        self.get_style_context().add_class("victus-window")
+
+        self._apply_css()
+
+        self.sys_info: SystemInfo = discover_system()
+        self.config: FanConfig = config or FanConfig.load()
+        self.controller: HardwareController = controller or HardwareController()
+        self.curve_engine: SmartCurveEngine = curve_engine or SmartCurveEngine()
+        self.on_config_changed = on_config_changed
+        self.embedded_in_tray = embedded_in_tray
+        self.on_quit_requested = on_quit_requested
+
+        self._poll_source_id: Optional[int] = None
+        self._busy_poll = False
+        self._busy_apply = False
+        self._suppress_signals = False
+        self._last_snap: Optional[TelemetrySnapshot] = None
+
+        self._build_ui()
+        self._install_shortcuts()
+        self._sync_controls_from_config()
+
+        if embedded_in_tray:
+            self.connect("delete-event", self._on_hide_instead_of_quit)
+        else:
+            self.connect("delete-event", self._on_quit_cleanup)
+            self._restart_polling()
+
+    def _apply_css(self) -> None:
+        provider = Gtk.CssProvider()
+        provider.load_from_data(APP_CSS)
+        screen = Gdk.Screen.get_default()
+        if screen is not None:
+            Gtk.StyleContext.add_provider_for_screen(
+                screen, provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+
+    def _install_shortcuts(self) -> None:
+        accel = Gtk.AccelGroup()
+        self.add_accel_group(accel)
+
+        def bind(key_name: str, mod: Gdk.ModifierType, cb: Callable[[], None]) -> None:
+            keyval, _ = Gtk.accelerator_parse(key_name)
+            accel.connect(keyval, mod, Gtk.AccelFlags.VISIBLE, lambda *_a: cb() or True)
+
+        ctrl = Gdk.ModifierType.CONTROL_MASK
+        bind("1", ctrl, lambda: self.stack.set_visible_child_name("control"))
+        bind("2", ctrl, lambda: self.stack.set_visible_child_name("curve"))
+        bind("3", ctrl, lambda: self.stack.set_visible_child_name("system"))
+        bind("a", ctrl, lambda: self._on_mode_clicked(None, "auto"))
+        bind("s", ctrl, lambda: self._on_mode_clicked(None, "smart"))
+        bind("b", ctrl, lambda: self._on_mode_clicked(None, "max"))
+        bind("q", ctrl, self._trigger_quit)
+        if self.embedded_in_tray:
+            bind("Escape", Gdk.ModifierType(0), self.hide)
+            bind("w", ctrl, self.hide)
+
+    def _build_ui(self) -> None:
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        root.set_margin_top(10)
+        root.set_margin_bottom(10)
+        root.set_margin_start(12)
+        root.set_margin_end(12)
+        self.add(root)
+
+        # Header
+        header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        title_lbl = Gtk.Label(label=f"{APP_NAME} v{__version__}", xalign=0)
+        title_lbl.get_style_context().add_class("header-title")
+        sub_lbl = Gtk.Label(
+            label=f"{self.sys_info.product_name} · Board {self.sys_info.board_name}",
+            xalign=0,
+        )
+        sub_lbl.get_style_context().add_class("header-subtitle")
+        title_box.pack_start(title_lbl, False, False, 0)
+        title_box.pack_start(sub_lbl, False, False, 0)
+        header.pack_start(title_box, True, True, 0)
+
+        self.power_badge = Gtk.Label(label="AC")
+        self.power_badge.get_style_context().add_class("header-subtitle")
+        header.pack_end(self.power_badge, False, False, 4)
+
+        self.mode_pill = Gtk.Label(label="AUTO")
+        self.mode_pill.get_style_context().add_class("status-pill-auto")
+        header.pack_end(self.mode_pill, False, False, 0)
+        root.pack_start(header, False, False, 0)
+
+        # Tabbed StackSwitcher for compact height
+        self.stack = Gtk.Stack()
+        self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
+        self.stack.set_transition_duration(140)
+
+        switcher = Gtk.StackSwitcher()
+        switcher.set_stack(self.stack)
+        switcher.set_halign(Gtk.Align.CENTER)
+        _set_a11y(switcher, "Navigation Tabs", "Switch between Control, Fan Curve, and System tabs (Ctrl+1/2/3).")
+        root.pack_start(switcher, False, False, 0)
+
+        self.stack.add_titled(self._build_control_tab(), "control", "Control")
+        self.stack.add_titled(self._build_curve_tab(), "curve", "Fan Curve")
+        self.stack.add_titled(self._build_system_tab(), "system", "System")
+        root.pack_start(self.stack, True, True, 0)
+
+        # Footer
+        footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.feedback_lbl = Gtk.Label(label="Ready (Ctrl+1/2/3 tabs · Ctrl+A/S/B modes)", xalign=0)
+        self.feedback_lbl.get_style_context().add_class("metric-sub")
+        self.feedback_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        footer.pack_start(self.feedback_lbl, True, True, 0)
+
+        if self.embedded_in_tray:
+            hide_btn = Gtk.Button(label="Hide to Tray")
+            _set_a11y(hide_btn, "Hide to Tray", "Minimize window to Cinnamon panel tray (Esc)")
+            hide_btn.connect("clicked", lambda *_: self.hide())
+            footer.pack_end(hide_btn, False, False, 0)
+        else:
+            tray_btn = Gtk.Button(label="Move to Tray")
+            _set_a11y(tray_btn, "Move to Tray", "Start the Cinnamon tray applet and close this standalone window")
+            tray_btn.connect("clicked", self._on_launch_tray)
+            footer.pack_end(tray_btn, False, False, 0)
+
+        root.pack_end(footer, False, False, 0)
+
+    def _build_control_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        if not self.sys_info.helper_installed:
+            warn_box = Gtk.Box()
+            warn_box.get_style_context().add_class("banner-warn")
+            warn_lbl = Gtk.Label(
+                label="Polkit helper not installed yet (writes prompt via pkexec). Run 'sudo ./install.sh' for seamless switching.",
+                xalign=0,
+            )
+            warn_lbl.set_line_wrap(True)
+            warn_box.pack_start(warn_lbl, True, True, 0)
+            box.pack_start(warn_box, False, False, 0)
+
+        # 2x2 Telemetry Cards
+        grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
+        self.lbl_fan1_val, self.lbl_fan1_sub = self._make_card(grid, 0, 0, "CPU FAN (FAN 1)")
+        self.lbl_fan2_val, self.lbl_fan2_sub = self._make_card(grid, 1, 0, "GPU FAN (FAN 2)")
+        self.lbl_cpu_val, self.lbl_cpu_sub = self._make_card(grid, 0, 1, "CPU PACKAGE")
+        self.lbl_gpu_val, self.lbl_gpu_sub = self._make_card(grid, 1, 1, "NVIDIA GPU")
+        box.pack_start(grid, False, False, 0)
+
+        # Live Chart
+        chart_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        chart_card.get_style_context().add_class("section-card")
+        self.chart = TelemetryChart()
+        chart_card.pack_start(self.chart, True, True, 0)
+        box.pack_start(chart_card, True, True, 0)
+
+        # Mode & Profile Controls
+        ctrl_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        ctrl_card.get_style_context().add_class("section-card")
+
+        mode_lbl = Gtk.Label(label="Fan Mode", xalign=0)
+        mode_lbl.get_style_context().add_class("metric-label")
+        ctrl_card.pack_start(mode_lbl, False, False, 0)
+
+        mode_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        self.mode_buttons: dict[str, Gtk.Button] = {}
+        modes = [("auto", "Auto (BIOS)"), ("smart", "Smart Curve"), ("max", "Max Boost")]
+        if self.sys_info.manual_pwm_supported:
+            modes.append(("manual", "Manual PWM"))
+        for key, label in modes:
+            btn = Gtk.Button(label=label)
+            btn.get_style_context().add_class("mode-btn")
+            _set_a11y(btn, f"Fan Mode {label}", f"Switch fan mode to {label}")
+            btn.connect("clicked", self._on_mode_clicked, key)
+            self.mode_buttons[key] = btn
+            mode_row.pack_start(btn, True, True, 0)
+        ctrl_card.pack_start(mode_row, False, False, 0)
+
+        prof_lbl = Gtk.Label(label="HP Thermal Profile", xalign=0)
+        prof_lbl.get_style_context().add_class("metric-label")
+        ctrl_card.pack_start(prof_lbl, False, False, 0)
+
+        prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        self.profile_buttons: dict[str, Gtk.Button] = {}
+        for prof in (self.sys_info.profile_choices or ["quiet", "cool", "balanced", "performance"]):
+            btn = Gtk.Button(label=prof.capitalize())
+            btn.get_style_context().add_class("mode-btn")
+            _set_a11y(btn, f"Thermal Profile {prof}", f"Set HP firmware thermal profile to {prof}")
+            btn.connect("clicked", self._on_profile_clicked, prof)
+            self.profile_buttons[prof] = btn
+            prof_row.pack_start(btn, True, True, 0)
+        ctrl_card.pack_start(prof_row, False, False, 0)
+
+        if self.sys_info.manual_pwm_supported:
+            self.scale_cpu = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+            self.scale_gpu = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
+            apply_btn = Gtk.Button(label="Apply Manual PWM %")
+            apply_btn.connect("clicked", self._on_apply_manual_pwm)
+            ctrl_card.pack_start(self.scale_cpu, False, False, 0)
+            ctrl_card.pack_start(self.scale_gpu, False, False, 0)
+            ctrl_card.pack_start(apply_btn, False, False, 0)
+
+        box.pack_start(ctrl_card, False, False, 0)
+        return box
+
+    def _build_curve_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        # Quick Cooling Presets
+        preset_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        preset_card.get_style_context().add_class("section-card")
+        p_lbl = Gtk.Label(label="Quick Cooling Presets (activates Smart Curve)", xalign=0)
+        p_lbl.get_style_context().add_class("section-title")
+        preset_card.pack_start(p_lbl, False, False, 0)
+
+        p_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+        for key, data in CURVE_PRESETS.items():
+            btn = Gtk.Button(label=str(data["label"]))
+            _set_a11y(btn, f"Preset {data['label']}", f"Apply {data['label']} temperature-vs-fan curve")
+            btn.connect("clicked", self._on_preset_clicked, key)
+            p_row.pack_start(btn, True, True, 0)
+        preset_card.pack_start(p_row, False, False, 0)
+        box.pack_start(preset_card, False, False, 0)
+
+        # Interactive Curve Canvas
+        graph_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+        graph_card.get_style_context().add_class("section-card")
+        g_lbl = Gtk.Label(label="Temperature vs Cooling Curve (drag handles or edit values below)", xalign=0)
+        g_lbl.get_style_context().add_class("section-title")
+        graph_card.pack_start(g_lbl, False, False, 0)
+        self.curve_canvas = InteractiveCurveCanvas(self.config, self._on_curve_dragged)
+        graph_card.pack_start(self.curve_canvas, True, True, 0)
+
+        self.smart_status_lbl = Gtk.Label(label="Smart Curve standby", xalign=0)
+        self.smart_status_lbl.get_style_context().add_class("metric-sub")
+        graph_card.pack_start(self.smart_status_lbl, False, False, 0)
+        box.pack_start(graph_card, True, True, 0)
+
+        # Fine-grained Spinbuttons + Combos
+        tune_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        tune_card.get_style_context().add_class("section-card")
+        sgrid = Gtk.Grid(column_spacing=10, row_spacing=6)
+
+        self.combo_sensor = Gtk.ComboBoxText()
+        for sid, sname in (
+            ("max", "Max (CPU / GPU)"),
+            ("cpu", "CPU Package"),
+            ("gpu", "NVIDIA GPU"),
+            ("nvme", "NVMe SSD"),
+        ):
+            self.combo_sensor.append(sid, sname)
+        _set_a11y(self.combo_sensor, "Trigger Sensor", "Select which temperature sensor drives Smart Curve")
+        self.combo_sensor.connect("changed", self._on_smart_setting_changed)
+
+        self.combo_idle_prof = Gtk.ComboBoxText()
+        self.combo_idle_prof.append("quiet", "Quiet (Silent)")
+        self.combo_idle_prof.append("cool", "Cool (Cooler Palm Rest)")
+        _set_a11y(self.combo_idle_prof, "Idle Profile", "Thermal profile used when temperature is below Balanced threshold")
+        self.combo_idle_prof.connect("changed", self._on_smart_setting_changed)
+
+        self.spin_warm = Gtk.SpinButton.new_with_range(40, 85, 1)
+        self.spin_perf = Gtk.SpinButton.new_with_range(45, 92, 1)
+        self.spin_boost = Gtk.SpinButton.new_with_range(60, 98, 1)
+        self.spin_hyst = Gtk.SpinButton.new_with_range(2, 20, 1)
+        self.spin_hold = Gtk.SpinButton.new_with_range(5, 120, 5)
+        for sp, name in (
+            (self.spin_warm, "Balanced Tier Temperature"),
+            (self.spin_perf, "Performance Tier Temperature"),
+            (self.spin_boost, "Max Boost Trigger Temperature"),
+            (self.spin_hyst, "Cool-down Hysteresis"),
+            (self.spin_hold, "Minimum Boost Hold Seconds"),
+        ):
+            _set_a11y(sp, name)
+            sp.connect("value-changed", self._on_smart_setting_changed)
+
+        sgrid.attach(Gtk.Label(label="Sensor:", xalign=0), 0, 0, 1, 1)
+        sgrid.attach(self.combo_sensor, 1, 0, 1, 1)
+        sgrid.attach(Gtk.Label(label="Idle Tier:", xalign=0), 2, 0, 1, 1)
+        sgrid.attach(self.combo_idle_prof, 3, 0, 1, 1)
+
+        sgrid.attach(Gtk.Label(label="Balanced (°C):", xalign=0), 0, 1, 1, 1)
+        sgrid.attach(self.spin_warm, 1, 1, 1, 1)
+        sgrid.attach(Gtk.Label(label="Perf (°C):", xalign=0), 2, 1, 1, 1)
+        sgrid.attach(self.spin_perf, 3, 1, 1, 1)
+
+        sgrid.attach(Gtk.Label(label="Max Boost (°C):", xalign=0), 0, 2, 1, 1)
+        sgrid.attach(self.spin_boost, 1, 2, 1, 1)
+        sgrid.attach(Gtk.Label(label="Hysteresis (°C):", xalign=0), 2, 2, 1, 1)
+        sgrid.attach(self.spin_hyst, 3, 2, 1, 1)
+
+        sgrid.attach(Gtk.Label(label="Min Hold (s):", xalign=0), 0, 3, 1, 1)
+        sgrid.attach(self.spin_hold, 1, 3, 1, 1)
+
+        tune_card.pack_start(sgrid, False, False, 0)
+        box.pack_start(tune_card, False, False, 0)
+        return box
+
+    def _build_system_tab(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+
+        asset_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        asset_card.get_style_context().add_class("section-card")
+        hdr = Gtk.Label(label="System Asset & Low-Overhead Options", xalign=0)
+        hdr.get_style_context().add_class("section-title")
+        asset_card.pack_start(hdr, False, False, 0)
+
+        self.chk_gpu_sleep = Gtk.CheckButton(
+            label="Protect battery: never wake sleeping NVIDIA GPU (D3cold)"
+        )
+        _set_a11y(self.chk_gpu_sleep, "Protect Sleeping GPU")
+        self.chk_gpu_sleep.connect("toggled", self._on_system_setting_changed)
+        asset_card.pack_start(self.chk_gpu_sleep, False, False, 0)
+
+        self.chk_battery_aware = Gtk.CheckButton(
+            label="Power-aware cooling: soften fan aggressiveness on Battery"
+        )
+        _set_a11y(self.chk_battery_aware, "Power-Aware Cooling")
+        self.chk_battery_aware.connect("toggled", self._on_system_setting_changed)
+        asset_card.pack_start(self.chk_battery_aware, False, False, 0)
+
+        self.chk_notify = Gtk.CheckButton(
+            label="Show desktop notifications when Max Boost engages/releases"
+        )
+        self.chk_notify.connect("toggled", self._on_system_setting_changed)
+        asset_card.pack_start(self.chk_notify, False, False, 0)
+
+        self.chk_restore_exit = Gtk.CheckButton(
+            label="Restore BIOS Auto fan control safely on app exit"
+        )
+        self.chk_restore_exit.connect("toggled", self._on_system_setting_changed)
+        asset_card.pack_start(self.chk_restore_exit, False, False, 0)
+
+        poll_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        poll_row.pack_start(Gtk.Label(label="Sensor poll interval (seconds):", xalign=0), False, False, 0)
+        self.spin_poll = Gtk.SpinButton.new_with_range(1, 10, 1)
+        _set_a11y(self.spin_poll, "Poll Interval Seconds", "Higher intervals reduce background CPU overhead")
+        self.spin_poll.connect("value-changed", self._on_system_setting_changed)
+        poll_row.pack_start(self.spin_poll, False, False, 0)
+        asset_card.pack_start(poll_row, False, False, 0)
+
+        box.pack_start(asset_card, False, False, 0)
+
+        info_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        info_card.get_style_context().add_class("section-card")
+        ihdr = Gtk.Label(label="Detected Hardware & Integration", xalign=0)
+        ihdr.get_style_context().add_class("section-title")
+        info_card.pack_start(ihdr, False, False, 0)
+
+        hw_text = (
+            f"System: {self.sys_info.vendor} {self.sys_info.product_name} (Board {self.sys_info.board_name})\n"
+            f"HP hwmon: {self.sys_info.hp_hwmon_path or 'Not found'}\n"
+            f"Profiles: {', '.join(self.sys_info.profile_choices) or 'Default'}\n"
+            f"Manual PWM registers: {'Available' if self.sys_info.manual_pwm_supported else 'Firmware Auto/Max + Profiles'}\n"
+            f"Polkit Helper: {'Installed (/usr/local/libexec/victus-fan-ctl)' if self.sys_info.helper_installed else 'Local (pkexec prompts)'}"
+        )
+        hw_lbl = Gtk.Label(label=hw_text, xalign=0)
+        hw_lbl.set_line_wrap(True)
+        hw_lbl.get_style_context().add_class("metric-sub")
+        info_card.pack_start(hw_lbl, False, False, 0)
+
+        btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        reset_btn = Gtk.Button(label="Reset Defaults")
+        _set_a11y(reset_btn, "Reset Defaults")
+        reset_btn.connect("clicked", self._on_reset_defaults)
+        btn_row.pack_start(reset_btn, False, False, 0)
+        info_card.pack_start(btn_row, False, False, 0)
+
+        box.pack_start(info_card, False, False, 0)
+        return box
+
+    def _make_card(
+        self, grid: Gtk.Grid, col: int, row: int, title: str
+    ) -> tuple[Gtk.Label, Gtk.Label]:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+        box.get_style_context().add_class("metric-card")
+        lbl_t = Gtk.Label(label=title, xalign=0)
+        lbl_t.get_style_context().add_class("metric-label")
+        lbl_v = Gtk.Label(label="--", xalign=0)
+        lbl_v.get_style_context().add_class("metric-value")
+        lbl_s = Gtk.Label(label="--", xalign=0)
+        lbl_s.get_style_context().add_class("metric-sub")
+        box.pack_start(lbl_t, False, False, 0)
+        box.pack_start(lbl_v, False, False, 0)
+        box.pack_start(lbl_s, False, False, 0)
+        grid.attach(box, col, row, 1, 1)
+        return lbl_v, lbl_s
+
+    def _sync_controls_from_config(self) -> None:
+        self._suppress_signals = True
+        try:
+            self.combo_sensor.set_active_id(self.config.sensor_source)
+            self.combo_idle_prof.set_active_id(self.config.idle_profile)
+            self.spin_warm.set_value(self.config.warm_temp_c)
+            self.spin_perf.set_value(self.config.perf_temp_c)
+            self.spin_boost.set_value(self.config.boost_temp_c)
+            self.spin_hyst.set_value(self.config.hysteresis_c)
+            self.spin_hold.set_value(self.config.min_hold_secs)
+            self.chk_gpu_sleep.set_active(self.config.respect_gpu_sleep)
+            self.chk_battery_aware.set_active(self.config.battery_saver_auto)
+            self.chk_notify.set_active(self.config.notifications_enabled)
+            self.chk_restore_exit.set_active(self.config.restore_auto_on_exit)
+            self.spin_poll.set_value(max(1, round(self.config.poll_interval_ms / 1000)))
+            if self.sys_info.manual_pwm_supported:
+                self.scale_cpu.set_value(self.config.manual_cpu_pct)
+                self.scale_gpu.set_value(self.config.manual_gpu_pct)
+        finally:
+            self._suppress_signals = False
+        self._refresh_button_highlights()
+        self.curve_canvas.queue_draw()
+
+    def _refresh_button_highlights(self) -> None:
+        for key, btn in self.mode_buttons.items():
+            ctx = btn.get_style_context()
+            if key == self.config.mode:
+                ctx.add_class("mode-btn-active")
+            else:
+                ctx.remove_class("mode-btn-active")
+
+        for prof, btn in self.profile_buttons.items():
+            ctx = btn.get_style_context()
+            if prof == self.config.profile:
+                ctx.add_class("mode-btn-active")
+            else:
+                ctx.remove_class("mode-btn-active")
+
+    def update_from_snapshot(
+        self, snap: TelemetrySnapshot, decision: Optional[CurveDecision] = None
+    ) -> None:
+        """Update all UI labels and charts from a telemetry snapshot."""
+        self._last_snap = snap
+        f1 = f"{snap.fan1_rpm} RPM" if snap.fan1_rpm is not None else "N/A"
+        f2 = f"{snap.fan2_rpm} RPM" if snap.fan2_rpm is not None else "N/A"
+        self.lbl_fan1_val.set_text(f1)
+        self.lbl_fan1_sub.set_text(
+            f"HW: {snap.pwm_mode.upper()}"
+            + (f" ({snap.pwm1_pct}%)" if snap.pwm1_pct is not None else "")
+        )
+        self.lbl_fan2_val.set_text(f2)
+        self.lbl_fan2_sub.set_text(f"Profile: {snap.platform_profile.capitalize()}")
+
+        cpu_str = f"{snap.cpu_temp_c:.1f} °C" if snap.cpu_temp_c is not None else "N/A"
+        self.lbl_cpu_val.set_text(cpu_str)
+        nvme_str = f"NVMe: {snap.nvme_temp_c:.1f}°C" if snap.nvme_temp_c is not None else "NVMe: --"
+        acpi_str = f"ACPI: {snap.acpi_temp_c:.1f}°C" if snap.acpi_temp_c is not None else ""
+        self.lbl_cpu_sub.set_text(f"{nvme_str}  {acpi_str}".strip())
+
+        if snap.gpu_sleeping:
+            self.lbl_gpu_val.set_text("Sleeping")
+            self.lbl_gpu_sub.set_text("D3cold power-save")
+        elif snap.gpu_temp_c is not None:
+            self.lbl_gpu_val.set_text(f"{snap.gpu_temp_c:.1f} °C")
+            max_t = snap.max_cpu_gpu_temp
+            self.lbl_gpu_sub.set_text(
+                f"Peak CPU/GPU: {max_t:.1f}°C" if max_t is not None else "Active"
+            )
+        else:
+            self.lbl_gpu_val.set_text("Idle")
+            self.lbl_gpu_sub.set_text("No GPU temp")
+
+        if snap.ac_online is True:
+            self.power_badge.set_text("AC Power")
+        elif snap.ac_online is False:
+            self.power_badge.set_text("Battery")
+        else:
+            self.power_badge.set_text("")
+
+        pill_ctx = self.mode_pill.get_style_context()
+        for cls in ("status-pill-auto", "status-pill-max", "status-pill-smart"):
+            pill_ctx.remove_class(cls)
+        if self.config.mode == "smart":
+            pill_ctx.add_class("status-pill-smart")
+            suffix = "BOOST" if (decision and decision.boost_active) else snap.pwm_mode.upper()
+            self.mode_pill.set_text(f"SMART · {suffix}")
+        elif snap.pwm_mode == "max":
+            pill_ctx.add_class("status-pill-max")
+            self.mode_pill.set_text("MAX BOOST")
+        else:
+            pill_ctx.add_class("status-pill-auto")
+            self.mode_pill.set_text(f"{snap.pwm_mode.upper()} · {snap.platform_profile.upper()}")
+
+        if decision is not None:
+            self.smart_status_lbl.set_text(f"Status: {decision.reason}")
+        else:
+            self.smart_status_lbl.set_text(
+                f"Standby: boosts at {self.config.boost_temp_c}°C, "
+                f"releases at {self.config.boost_temp_c - self.config.hysteresis_c}°C"
+            )
+
+        self.curve_canvas.current_temp_c = self.curve_engine.select_sensor_temp(
+            snap, self.config.sensor_source
+        )
+        if self.curve_canvas.get_mapped():
+            self.curve_canvas.queue_draw()
+
+        boost_line = self.config.boost_temp_c if self.config.mode == "smart" else None
+        self.chart.push(snap, boost_line, redraw=self.is_visible())
+
+        if self.config.mode != "smart" and snap.platform_profile in self.profile_buttons:
+            if self.config.profile != snap.platform_profile:
+                self.config.profile = snap.platform_profile
+                self._refresh_button_highlights()
+
+    def _on_mode_clicked(self, _btn: Optional[Gtk.Button], mode: str) -> None:
+        if mode == "manual" and not self.sys_info.manual_pwm_supported:
+            return
+        prev_mode = self.config.mode
+        self.config.mode = mode
+        self.config.save()
+        self._refresh_button_highlights()
+
+        if mode == "smart":
+            self.curve_engine.reset()
+            self.feedback_lbl.set_text("Smart Curve activated.")
+            if self.on_config_changed:
+                self.on_config_changed(self.config)
+            return
+
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+
+        self._apply_async(
+            lambda: self.controller.set_fan_mode(mode),
+            f"Fan mode set to {mode.upper()}",
+            revert_mode=prev_mode,
+        )
+
+    def _on_profile_clicked(self, _btn: Gtk.Button, profile: str) -> None:
+        prev_mode = self.config.mode
+        prev_profile = self.config.profile
+        self.config.profile = profile
+        if self.config.mode == "smart":
+            self.config.mode = "auto"
+        self.config.save()
+        self._refresh_button_highlights()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self._apply_async(
+            lambda: self.controller.set_platform_profile(profile),
+            f"Thermal profile set to {profile.capitalize()}",
+            revert_mode=prev_mode,
+            revert_profile=prev_profile,
+        )
+
+    def _on_apply_manual_pwm(self, _btn: Gtk.Button) -> None:
+        cpu_pct = int(self.scale_cpu.get_value())
+        gpu_pct = int(self.scale_gpu.get_value())
+        self.config.mode = "manual"
+        self.config.manual_cpu_pct = cpu_pct
+        self.config.manual_gpu_pct = gpu_pct
+        self.config.save()
+        self._refresh_button_highlights()
+        self._apply_async(
+            lambda: self.controller.apply_state("manual", self.config.profile, cpu_pct, gpu_pct),
+            f"Manual PWM set: CPU {cpu_pct}%, GPU {gpu_pct}%",
+        )
+
+    def _on_preset_clicked(self, _btn: Gtk.Button, preset_key: str) -> None:
+        self.config.apply_preset(preset_key)
+        self.config.save()
+        self.curve_engine.reset()
+        self._sync_controls_from_config()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        label = CURVE_PRESETS[preset_key]["label"]
+        self.feedback_lbl.set_text(f"Applied '{label}' Smart Curve preset.")
+
+    def _on_curve_dragged(self, handle_key: str, temp: int) -> None:
+        if handle_key == "warm":
+            self.config.warm_temp_c = min(temp, self.config.perf_temp_c - 3)
+        elif handle_key == "perf":
+            self.config.perf_temp_c = max(
+                self.config.warm_temp_c + 3, min(temp, self.config.boost_temp_c - 3)
+            )
+        elif handle_key == "boost":
+            self.config.boost_temp_c = max(self.config.perf_temp_c + 3, temp)
+        self.config.save()
+        self._sync_controls_from_config()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self.feedback_lbl.set_text(
+            f"Curve updated: Bal {self.config.warm_temp_c}°C · Perf {self.config.perf_temp_c}°C · Max {self.config.boost_temp_c}°C"
+        )
+
+    def _on_smart_setting_changed(self, *_args: object) -> None:
+        if self._suppress_signals:
+            return
+        self.config.sensor_source = self.combo_sensor.get_active_id() or "max"
+        self.config.idle_profile = self.combo_idle_prof.get_active_id() or "quiet"
+
+        warm = int(self.spin_warm.get_value())
+        perf = int(self.spin_perf.get_value())
+        boost = int(self.spin_boost.get_value())
+        if perf < warm + 3:
+            perf = warm + 3
+        if boost < perf + 3:
+            boost = perf + 3
+
+        self.config.warm_temp_c = warm
+        self.config.perf_temp_c = perf
+        self.config.boost_temp_c = boost
+        self.config.hysteresis_c = int(self.spin_hyst.get_value())
+        self.config.min_hold_secs = int(self.spin_hold.get_value())
+        self.config.save()
+        self._sync_controls_from_config()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self.feedback_lbl.set_text("Fan curve settings saved.")
+
+    def _on_system_setting_changed(self, *_args: object) -> None:
+        if self._suppress_signals:
+            return
+        self.config.respect_gpu_sleep = self.chk_gpu_sleep.get_active()
+        self.config.battery_saver_auto = self.chk_battery_aware.get_active()
+        self.config.notifications_enabled = self.chk_notify.get_active()
+        self.config.restore_auto_on_exit = self.chk_restore_exit.get_active()
+        new_ms = int(self.spin_poll.get_value()) * 1000
+        poll_changed = new_ms != self.config.poll_interval_ms
+        self.config.poll_interval_ms = new_ms
+        self.config.save()
+
+        if poll_changed and not self.embedded_in_tray:
+            self._restart_polling()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self.feedback_lbl.set_text("System settings saved.")
+
+    def _on_reset_defaults(self, _btn: Gtk.Button) -> None:
+        self.config = FanConfig()
+        self.config.save()
+        self.curve_engine.reset()
+        self._sync_controls_from_config()
+        if not self.embedded_in_tray:
+            self._restart_polling()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self.feedback_lbl.set_text("Restored default settings.")
+
+    def _apply_async(
+        self,
+        fn: Callable[[], tuple[bool, str]],
+        success_msg: str,
+        revert_mode: Optional[str] = None,
+        revert_profile: Optional[str] = None,
+    ) -> None:
+        if self._busy_apply:
+            return
+        self._busy_apply = True
+        self.feedback_lbl.set_text("Applying hardware setting...")
+
+        def worker() -> None:
+            ok, msg = fn()
+            GLib.idle_add(
+                self._on_apply_done,
+                ok,
+                success_msg if ok else msg,
+                revert_mode,
+                revert_profile,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_apply_done(
+        self,
+        ok: bool,
+        message: str,
+        revert_mode: Optional[str],
+        revert_profile: Optional[str],
+    ) -> bool:
+        self._busy_apply = False
+        if not ok:
+            if revert_mode is not None:
+                self.config.mode = revert_mode
+            if revert_profile is not None:
+                self.config.profile = revert_profile
+            self.config.save()
+            self._refresh_button_highlights()
+            if self.on_config_changed:
+                self.on_config_changed(self.config)
+        self.feedback_lbl.set_text(message if ok else f"Cancelled/Error: {message}")
+        return False
+
+    def _restart_polling(self) -> None:
+        if self._poll_source_id is not None:
+            GLib.source_remove(self._poll_source_id)
+            self._poll_source_id = None
+        self._trigger_poll()
+        self._poll_source_id = GLib.timeout_add(
+            self.config.poll_interval_ms, self._trigger_poll
+        )
+
+    def _trigger_poll(self) -> bool:
+        if self._busy_poll:
+            return True
+        self._busy_poll = True
+
+        def worker() -> None:
+            snap = read_telemetry(respect_gpu_sleep=self.config.respect_gpu_sleep)
+            decision: Optional[CurveDecision] = None
+            if self.config.mode == "smart":
+                decision = self.curve_engine.evaluate(
+                    snap,
+                    self.config,
+                    manual_pwm_supported=self.sys_info.manual_pwm_supported,
+                )
+                self._apply_curve_if_needed(snap, decision)
+            GLib.idle_add(self._finish_poll, snap, decision)
+
+        threading.Thread(target=worker, daemon=True).start()
+        return True
+
+    def _apply_curve_if_needed(
+        self, snap: TelemetrySnapshot, decision: CurveDecision
+    ) -> None:
+        need_mode = snap.pwm_mode != decision.target_mode
+        need_prof = snap.platform_profile != decision.target_profile
+        if decision.target_mode == "manual" and decision.target_pwm_pct is not None:
+            self.controller.apply_state(
+                "manual",
+                decision.target_profile,
+                decision.target_pwm_pct,
+                decision.target_pwm_pct,
+            )
+        elif need_mode and need_prof:
+            self.controller.apply_state(decision.target_mode, decision.target_profile)
+        elif need_mode:
+            self.controller.set_fan_mode(decision.target_mode)
+        elif need_prof:
+            self.controller.set_platform_profile(decision.target_profile)
+
+    def _finish_poll(
+        self, snap: TelemetrySnapshot, decision: Optional[CurveDecision]
+    ) -> bool:
+        self._busy_poll = False
+        self.update_from_snapshot(snap, decision)
+        return False
+
+    def _on_launch_tray(self, _btn: Gtk.Button) -> None:
+        env = os.environ.copy()
+        pkg_root = str(Path(__file__).resolve().parent.parent)
+        prev_pp = env.get("PYTHONPATH", "")
+        env["PYTHONPATH"] = f"{pkg_root}:{prev_pp}" if prev_pp else pkg_root
+        subprocess.Popen([sys.executable, "-m", "victus_fan.tray"], env=env)
+        if self._poll_source_id is not None:
+            GLib.source_remove(self._poll_source_id)
+            self._poll_source_id = None
+        if Gtk.main_level() > 0:
+            Gtk.main_quit()
+        self.destroy()
+
+    def _on_hide_instead_of_quit(self, *_args: object) -> bool:
+        self.hide()
+        return True
+
+    def _trigger_quit(self) -> None:
+        if self.on_quit_requested:
+            self.on_quit_requested()
+        else:
+            self._on_quit_cleanup()
+            self.destroy()
+
+    def _on_quit_cleanup(self, *_args: object) -> bool:
+        if self._poll_source_id is not None:
+            GLib.source_remove(self._poll_source_id)
+            self._poll_source_id = None
+        if self.config.mode == "smart" and self.config.restore_auto_on_exit:
+            self.controller.set_fan_mode("auto")
+        if Gtk.main_level() > 0:
+            Gtk.main_quit()
+        return False
+
+
+def main() -> int:
+    win = FanControlWindow()
+    win.show_all()
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
