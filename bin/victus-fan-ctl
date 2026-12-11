@@ -1,0 +1,151 @@
+#!/usr/bin/env python3
+"""Privileged sysfs helper for Victus Fan Controller.
+
+Strictly validates all inputs and writes only to hp-wmi hwmon and
+platform_profile sysfs attributes. Intended to be invoked via pkexec.
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import Optional
+
+SYS_HWMON = Path("/sys/class/hwmon")
+WMI_PROFILE = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/profile")
+WMI_CHOICES = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/choices")
+ACPI_PROFILE = Path("/sys/firmware/acpi/platform_profile")
+ACPI_CHOICES = Path("/sys/firmware/acpi/platform_profile_choices")
+
+MODE_MAP = {"max": "0", "manual": "1", "auto": "2"}
+VALID_PROFILES = {"quiet", "cool", "balanced", "performance"}
+
+
+def find_hp_hwmon() -> Optional[Path]:
+    if not SYS_HWMON.exists():
+        return None
+    for entry in sorted(SYS_HWMON.iterdir()):
+        name_file = entry / "name"
+        try:
+            if name_file.read_text(encoding="utf-8").strip() == "hp":
+                return entry
+        except OSError:
+            continue
+    return None
+
+
+def get_profile_paths() -> tuple[Path, Path]:
+    if WMI_PROFILE.exists() and WMI_CHOICES.exists():
+        return WMI_PROFILE, WMI_CHOICES
+    return ACPI_PROFILE, ACPI_CHOICES
+
+
+def read_status() -> int:
+    hw = find_hp_hwmon()
+    prof_path, choices_path = get_profile_paths()
+    data = {
+        "hwmon": str(hw) if hw else None,
+        "pwm1_enable": None,
+        "fan1_rpm": None,
+        "fan2_rpm": None,
+        "manual_pwm_supported": bool(hw and (hw / "pwm1").exists()),
+        "profile": None,
+        "choices": [],
+    }
+    if hw:
+        for key, fname in (("pwm1_enable", "pwm1_enable"), ("fan1_rpm", "fan1_input"), ("fan2_rpm", "fan2_input")):
+            try:
+                data[key] = int((hw / fname).read_text(encoding="utf-8").strip())
+            except (OSError, ValueError):
+                pass
+    try:
+        data["profile"] = prof_path.read_text(encoding="utf-8").strip()
+    except OSError:
+        pass
+    try:
+        data["choices"] = choices_path.read_text(encoding="utf-8").strip().split()
+    except OSError:
+        pass
+    print(json.dumps(data))
+    return 0
+
+
+def set_mode(mode: str) -> None:
+    if mode not in MODE_MAP:
+        raise ValueError(f"Unsupported fan mode '{mode}'. Choose from: auto, max, manual.")
+    hw = find_hp_hwmon()
+    if not hw or not (hw / "pwm1_enable").exists():
+        raise RuntimeError("HP WMI hwmon fan interface not found.")
+    if mode == "manual" and not (hw / "pwm1").exists():
+        raise RuntimeError(
+            "Manual RPM PWM registers (pwm1/pwm2) are not exposed by hp-wmi on this board. "
+            "Use Smart Curve, Auto, or Max Boost instead."
+        )
+    (hw / "pwm1_enable").write_text(MODE_MAP[mode] + "\n", encoding="utf-8")
+
+
+def set_pwm(cpu_pwm_str: str, gpu_pwm_str: Optional[str] = None) -> None:
+    hw = find_hp_hwmon()
+    if not hw or not (hw / "pwm1").exists():
+        raise RuntimeError("Manual PWM registers (pwm1/pwm2) are not supported on this board.")
+    cpu_pwm = int(cpu_pwm_str)
+    gpu_pwm = int(gpu_pwm_str) if gpu_pwm_str is not None else cpu_pwm
+    if not (0 <= cpu_pwm <= 255 and 0 <= gpu_pwm <= 255):
+        raise ValueError("PWM values must be integers in 0..255.")
+    (hw / "pwm1_enable").write_text("1\n", encoding="utf-8")
+    (hw / "pwm1").write_text(f"{cpu_pwm}\n", encoding="utf-8")
+    if (hw / "pwm2").exists():
+        (hw / "pwm2").write_text(f"{gpu_pwm}\n", encoding="utf-8")
+
+
+def set_profile(profile: str) -> None:
+    if profile not in VALID_PROFILES:
+        raise ValueError(f"Unsupported profile '{profile}'.")
+    prof_path, choices_path = get_profile_paths()
+    if not prof_path.exists():
+        raise RuntimeError("Platform profile sysfs interface not found.")
+    try:
+        choices = set(choices_path.read_text(encoding="utf-8").strip().split())
+    except OSError:
+        choices = VALID_PROFILES
+    if profile not in choices:
+        raise ValueError(f"Profile '{profile}' is not supported by firmware ({sorted(choices)}).")
+    prof_path.write_text(profile + "\n", encoding="utf-8")
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) < 2:
+        print("Usage: victus-fan-ctl <status|set-mode|set-pwm|set-profile|apply> ...", file=sys.stderr)
+        return 2
+
+    cmd = argv[1]
+    try:
+        if cmd == "status":
+            return read_status()
+        if cmd == "set-mode" and len(argv) == 3:
+            set_mode(argv[2])
+            return 0
+        if cmd == "set-pwm" and len(argv) in (3, 4):
+            set_pwm(argv[2], argv[3] if len(argv) == 4 else None)
+            return 0
+        if cmd == "set-profile" and len(argv) == 3:
+            set_profile(argv[2])
+            return 0
+        if cmd == "apply" and len(argv) in (4, 6):
+            mode, profile = argv[2], argv[3]
+            set_profile(profile)
+            if mode == "manual" and len(argv) == 6:
+                set_pwm(argv[4], argv[5])
+            else:
+                set_mode(mode)
+            return 0
+        print(f"Invalid arguments for command '{cmd}'.", file=sys.stderr)
+        return 2
+    except (ValueError, RuntimeError, OSError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
