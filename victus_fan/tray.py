@@ -44,6 +44,33 @@ from .hardware import (
 from .smart_curve import CurveDecision, SmartCurveEngine
 
 
+def get_ipc_socket_path() -> Path:
+    runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime_dir and Path(runtime_dir).is_dir():
+        return Path(runtime_dir) / "victus-fan-controller.sock"
+    return Path(f"/tmp/victus-fan-controller-{os.getuid()}.sock")
+
+
+def notify_existing_instance(command: str = "SHOW") -> bool:
+    """Ping a running tray instance over Unix socket. Returns True if handled."""
+    sock_path = get_ipc_socket_path()
+    if not sock_path.exists():
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(1.0)
+            client.connect(str(sock_path))
+            client.sendall((command + "\n").encode("utf-8"))
+        return True
+    except OSError:
+        # Stale socket from crashed run
+        try:
+            sock_path.unlink()
+        except OSError:
+            pass
+        return False
+
+
 class VictusTrayApplet:
     """System tray applet for Linux Mint Cinnamon using XApp.StatusIcon."""
 
@@ -98,6 +125,39 @@ class VictusTrayApplet:
 
         self._restart_poll_timer()
 
+    def _start_ipc_server(self) -> None:
+        sock_path = get_ipc_socket_path()
+        try:
+            if sock_path.exists():
+                sock_path.unlink()
+            srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            srv.bind(str(sock_path))
+            srv.listen(4)
+            srv.settimeout(1.0)
+            self._ipc_socket = srv
+            self._ipc_running = True
+            threading.Thread(target=self._ipc_loop, daemon=True).start()
+        except OSError:
+            self._ipc_socket = None
+
+    def _ipc_loop(self) -> None:
+        assert self._ipc_socket is not None
+        while self._ipc_running:
+            try:
+                conn, _ = self._ipc_socket.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                try:
+                    data = conn.recv(64).decode("utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                if data == "SHOW":
+                    GLib.idle_add(self._toggle_window, True)
+                elif data == "QUIT":
+                    GLib.idle_add(self.quit)
 
     def _build_menu(self) -> None:
         self.item_status = Gtk.MenuItem(label="Reading sensors...")
