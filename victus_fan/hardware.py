@@ -245,3 +245,142 @@ def read_cpu_temps(
     return pkg_temp, core_temps
 
 
+def is_nvidia_gpu_sleeping(pci_root: Path = SYS_PCI) -> bool:
+    """Return True when an NVIDIA PCI display device is suspended in D3cold."""
+    pm_file = (
+        _CACHE.get_nvidia_pm_file(pci_root)
+        if pci_root == SYS_PCI
+        else _SensorPathCache().get_nvidia_pm_file(pci_root)
+    )
+    if pm_file is None:
+        return False
+    return _read_text(pm_file) == "suspended"
+
+
+def read_gpu_temp(respect_gpu_sleep: bool = True) -> tuple[Optional[float], bool]:
+    """Read GPU temperature without waking a D3cold-suspended NVIDIA GPU.
+
+    Returns (temp_c, is_sleeping).
+    """
+    if respect_gpu_sleep and is_nvidia_gpu_sleeping():
+        return None, True
+
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi:
+        try:
+            res = subprocess.run(
+                [
+                    nvidia_smi,
+                    "--query-gpu=temperature.gpu",
+                    "--format=csv,noheader,nounits",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=3.0,
+                check=False,
+            )
+            if res.returncode == 0 and res.stdout.strip():
+                first_line = res.stdout.strip().splitlines()[0].strip()
+                if first_line not in {"[N/A]", "N/A"}:
+                    return float(first_line), False
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+
+    for name in ("amdgpu", "nouveau", "radeon"):
+        hw = find_hwmon_by_name(name)
+        if hw:
+            val = _read_int(hw / "temp1_input")
+            if val is not None:
+                return round(val / 1000.0, 1), False
+    return None, False
+
+
+def read_ac_online(ps_root: Path = SYS_POWER_SUPPLY) -> Optional[bool]:
+    """Return True if AC mains is plugged in, False if on battery, None if unknown."""
+    online_file = (
+        _CACHE.get_ac_online_file(ps_root)
+        if ps_root == SYS_POWER_SUPPLY
+        else _SensorPathCache().get_ac_online_file(ps_root)
+    )
+    if online_file is None:
+        return None
+    val = _read_int(online_file)
+    return bool(val) if val is not None else None
+
+
+def read_telemetry(
+    hwmon_root: Path = SYS_HWMON,
+    thermal_root: Path = SYS_THERMAL,
+    profile_path: Optional[Path] = None,
+    include_gpu: bool = True,
+    respect_gpu_sleep: bool = True,
+    ps_root: Path = SYS_POWER_SUPPLY,
+) -> TelemetrySnapshot:
+    """Collect a lightweight hardware telemetry snapshot using cached sysfs paths."""
+    if hwmon_root == SYS_HWMON and thermal_root == SYS_THERMAL:
+        _CACHE.ensure_hwmon(hwmon_root, thermal_root)
+        hp_hw = _CACHE.hp_hw
+        acpi_fan_hw = _CACHE.acpi_fan_hw
+        nvme_hw = _CACHE.nvme_hw
+        acpitz_hw = _CACHE.acpitz_hw
+        cpu_pkg_file = _CACHE.cpu_pkg_file
+    else:
+        hp_hw = find_hwmon_by_name("hp", hwmon_root)
+        acpi_fan_hw = find_hwmon_by_name("acpi_fan", hwmon_root)
+        nvme_hw = find_hwmon_by_name("nvme", hwmon_root)
+        acpitz_hw = find_hwmon_by_name("acpitz", hwmon_root)
+        cpu_pkg_file = _SensorPathCache._locate_cpu_pkg_file(hwmon_root, thermal_root)
+
+    fan1_rpm = _read_int(hp_hw / "fan1_input") if hp_hw else None
+    fan2_rpm = _read_int(hp_hw / "fan2_input") if hp_hw else None
+    acpi_fan_rpm = _read_int(acpi_fan_hw / "fan1_input") if acpi_fan_hw else None
+
+    pwm_mode_num = _read_int(hp_hw / "pwm1_enable") if hp_hw else None
+    pwm_mode = (
+        PWM_MODE_TO_NAME.get(pwm_mode_num, "unknown")
+        if pwm_mode_num is not None
+        else "unknown"
+    )
+
+    pwm1_raw = _read_int(hp_hw / "pwm1") if hp_hw else None
+    pwm2_raw = _read_int(hp_hw / "pwm2") if hp_hw else None
+    pwm1_pct = round(pwm1_raw * 100 / 255) if pwm1_raw is not None else None
+    pwm2_pct = round(pwm2_raw * 100 / 255) if pwm2_raw is not None else None
+
+    if profile_path is None:
+        wmi_prof = HP_WMI_PROFILE_DIR / "profile"
+        profile_path = wmi_prof if wmi_prof.exists() else ACPI_PLATFORM_PROFILE
+    platform_profile = _read_text(profile_path) or "unknown"
+
+    cpu_raw = _read_int(cpu_pkg_file) if cpu_pkg_file else None
+    cpu_temp_c = round(cpu_raw / 1000.0, 1) if cpu_raw is not None else None
+
+    if include_gpu:
+        gpu_temp_c, gpu_sleeping = read_gpu_temp(respect_gpu_sleep=respect_gpu_sleep)
+    else:
+        gpu_temp_c, gpu_sleeping = None, False
+
+    nvme_raw = _read_int(nvme_hw / "temp1_input") if nvme_hw else None
+    nvme_temp_c = round(nvme_raw / 1000.0, 1) if nvme_raw is not None else None
+
+    acpitz_raw = _read_int(acpitz_hw / "temp1_input") if acpitz_hw else None
+    acpi_temp_c = round(acpitz_raw / 1000.0, 1) if acpitz_raw is not None else None
+
+    return TelemetrySnapshot(
+        timestamp=time.time(),
+        fan1_rpm=fan1_rpm,
+        fan2_rpm=fan2_rpm,
+        acpi_fan_rpm=acpi_fan_rpm,
+        pwm_mode=pwm_mode,
+        pwm1_pct=pwm1_pct,
+        pwm2_pct=pwm2_pct,
+        platform_profile=platform_profile,
+        cpu_temp_c=cpu_temp_c,
+        gpu_temp_c=gpu_temp_c,
+        nvme_temp_c=nvme_temp_c,
+        acpi_temp_c=acpi_temp_c,
+        ac_online=read_ac_online(ps_root),
+        gpu_sleeping=gpu_sleeping,
+    )
+
+
