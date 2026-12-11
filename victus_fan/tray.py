@@ -1,4 +1,4 @@
-"""Cinnamon XApp StatusIcon tray applet with single-instance IPC and Smart Curve."""
+"""System tray applet (XApp.StatusIcon / AyatanaAppIndicator3) with IPC & Smart Curve."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ except (ImportError, ValueError):
 
 from . import APP_NAME
 from .config import CURVE_PRESETS, FanConfig
-from .gui import FanControlWindow
+from .gui import FanControlWindow, pick_theme_icon
 from .hardware import (
     HardwareController,
     SystemInfo,
@@ -63,7 +63,6 @@ def notify_existing_instance(command: str = "SHOW") -> bool:
             client.sendall((command + "\n").encode("utf-8"))
         return True
     except OSError:
-        # Stale socket from crashed run
         try:
             sock_path.unlink()
         except OSError:
@@ -72,11 +71,13 @@ def notify_existing_instance(command: str = "SHOW") -> bool:
 
 
 class VictusTrayApplet:
-    """System tray applet for Linux Mint Cinnamon using XApp.StatusIcon."""
+    """Cross-desktop Linux system tray applet (XApp on Cinnamon/MATE, Ayatana fallback)."""
 
     def __init__(self, start_hidden: bool = True, enable_ipc: bool = True) -> None:
-        self.sys_info: SystemInfo = discover_system()
         self.config: FanConfig = FanConfig.load()
+        self.sys_info: SystemInfo = discover_system(
+            preferred_driver=self.config.preferred_hwmon or None
+        )
         self.controller = HardwareController()
         self.curve_engine = SmartCurveEngine()
 
@@ -89,6 +90,12 @@ class VictusTrayApplet:
         self._last_decision: Optional[CurveDecision] = None
         self._ipc_socket: Optional[socket.socket] = None
         self._ipc_running = False
+        self._icon_idle = pick_theme_icon(
+            ("speedometer-symbolic", "weather-windy-symbolic", "preferences-system-symbolic")
+        )
+        self._icon_boost = pick_theme_icon(
+            ("weather-windy-symbolic", "speedometer-symbolic", "preferences-system-symbolic")
+        )
 
         if HAS_NOTIFY:
             Notify.init(APP_NAME)
@@ -99,8 +106,8 @@ class VictusTrayApplet:
         if HAS_XAPP:
             self.status_icon = XApp.StatusIcon()
             self.status_icon.set_name("victus-fan-controller")
-            self.status_icon.set_icon_name("sensors-fan-symbolic")
-            self.status_icon.set_label("Victus Fan")
+            self.status_icon.set_icon_name(self._icon_idle)
+            self.status_icon.set_label("Fan Ctrl")
             self.status_icon.set_tooltip_text(APP_NAME)
             self.status_icon.set_secondary_menu(self.menu)
             self.status_icon.connect("activate", self._on_icon_activate)
@@ -111,7 +118,7 @@ class VictusTrayApplet:
 
             self.indicator = AyatanaAppIndicator3.Indicator.new(
                 "victus-fan-controller",
-                "sensors-fan-symbolic",
+                self._icon_idle,
                 AyatanaAppIndicator3.IndicatorCategory.HARDWARE,
             )
             self.indicator.set_status(AyatanaAppIndicator3.IndicatorStatus.ACTIVE)
@@ -185,7 +192,6 @@ class VictusTrayApplet:
 
         self.menu.append(Gtk.SeparatorMenuItem())
 
-        # Quick Smart Curve Presets submenu
         preset_root = Gtk.MenuItem(label="Smart Curve Preset")
         preset_sub = Gtk.Menu()
         for key, pdata in CURVE_PRESETS.items():
@@ -195,19 +201,18 @@ class VictusTrayApplet:
         preset_root.set_submenu(preset_sub)
         self.menu.append(preset_root)
 
-        # Thermal profile submenu
-        prof_root = Gtk.MenuItem(label="HP Thermal Profile")
-        prof_sub = Gtk.Menu()
         self.profile_items: dict[str, Gtk.CheckMenuItem] = {}
-        choices = self.sys_info.profile_choices or ["quiet", "cool", "balanced", "performance"]
-        for prof in choices:
-            item = Gtk.CheckMenuItem(label=prof.capitalize())
-            item.set_draw_as_radio(True)
-            item.connect("toggled", self._on_menu_profile_toggled, prof)
-            self.profile_items[prof] = item
-            prof_sub.append(item)
-        prof_root.set_submenu(prof_sub)
-        self.menu.append(prof_root)
+        if self.sys_info.profile_choices:
+            prof_root = Gtk.MenuItem(label="Thermal Profile")
+            prof_sub = Gtk.Menu()
+            for prof in self.sys_info.profile_choices:
+                item = Gtk.CheckMenuItem(label=prof.replace("-", " ").title())
+                item.set_draw_as_radio(True)
+                item.connect("toggled", self._on_menu_profile_toggled, prof)
+                self.profile_items[prof] = item
+                prof_sub.append(item)
+            prof_root.set_submenu(prof_sub)
+            self.menu.append(prof_root)
 
         self.menu.append(Gtk.SeparatorMenuItem())
 
@@ -348,13 +353,17 @@ class VictusTrayApplet:
         self._busy_poll = True
 
         def worker() -> None:
-            snap = read_telemetry(respect_gpu_sleep=self.config.respect_gpu_sleep)
+            snap = read_telemetry(
+                respect_gpu_sleep=self.config.respect_gpu_sleep,
+                preferred_driver=self.config.preferred_hwmon or None,
+            )
             decision: Optional[CurveDecision] = None
             if self.config.mode == "smart":
                 decision = self.curve_engine.evaluate(
                     snap,
                     self.config,
                     manual_pwm_supported=self.sys_info.manual_pwm_supported,
+                    available_profiles=self.sys_info.profile_choices,
                 )
                 self._apply_decision(snap, decision)
             GLib.idle_add(self._on_poll_done, snap, decision)
@@ -366,11 +375,12 @@ class VictusTrayApplet:
         self, snap: TelemetrySnapshot, decision: CurveDecision
     ) -> None:
         need_mode = snap.pwm_mode != decision.target_mode
-        need_prof = snap.platform_profile != decision.target_profile
+        has_prof = decision.target_profile != "none"
+        need_prof = has_prof and (snap.platform_profile != decision.target_profile)
         if decision.target_mode == "manual" and decision.target_pwm_pct is not None:
             self.controller.apply_state(
                 "manual",
-                decision.target_profile,
+                decision.target_profile if has_prof else None,
                 decision.target_pwm_pct,
                 decision.target_pwm_pct,
             )
@@ -418,14 +428,15 @@ class VictusTrayApplet:
         )
         nvme_t = f"{snap.nvme_temp_c:.1f}°C" if snap.nvme_temp_c is not None else "--"
 
+        fans_txt = f"{f1} / {f2} RPM" if snap.fan2_rpm is not None else f"{f1} RPM"
         self.item_status.set_label(
-            f"Fans: {f1} / {f2} RPM  [{snap.pwm_mode.upper()} · {snap.platform_profile}]"
+            f"Fans: {fans_txt}  [{snap.pwm_mode.upper()} · {snap.platform_profile}]"
         )
         self.item_temps.set_label(f"CPU: {cpu_t}  |  GPU: {gpu_t}  |  NVMe: {nvme_t}")
 
         tooltip = (
             f"{APP_NAME}\n"
-            f"Fan 1 (CPU): {f1} RPM | Fan 2 (GPU): {f2} RPM\n"
+            f"Fans: {fans_txt}\n"
             f"CPU: {cpu_t} | GPU: {gpu_t} | NVMe: {nvme_t}\n"
             f"Mode: {self.config.mode.upper()} (HW: {snap.pwm_mode}) | Profile: {snap.platform_profile}"
         )
@@ -433,12 +444,9 @@ class VictusTrayApplet:
         if HAS_XAPP:
             self.status_icon.set_label(panel_label)
             self.status_icon.set_tooltip_text(tooltip)
-            icon_name = (
-                "weather-windy-symbolic"
-                if snap.pwm_mode == "max"
-                else "sensors-fan-symbolic"
+            self.status_icon.set_icon_name(
+                self._icon_boost if snap.pwm_mode == "max" else self._icon_idle
             )
-            self.status_icon.set_icon_name(icon_name)
         else:
             self.indicator.set_label(panel_label, "8888 RPM · 88°C")
 
@@ -451,7 +459,7 @@ class VictusTrayApplet:
         if not (HAS_NOTIFY and self.config.notifications_enabled):
             return
         try:
-            n = Notify.Notification.new(title, body, "sensors-fan-symbolic")
+            n = Notify.Notification.new(title, body, self._icon_idle)
             n.show()
         except Exception:
             pass

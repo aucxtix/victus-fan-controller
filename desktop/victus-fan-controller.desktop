@@ -1,11 +1,11 @@
 [Desktop Entry]
 Version=1.0
 Type=Application
-Name=Victus Fan Controller
-Comment=Monitor temperatures and control HP Victus fan speed and thermal profiles
+Name=Linux Fan Controller
+Comment=Monitor temperatures and control system fan speed and thermal profiles
 Exec=/usr/local/bin/victus-fan-controller --tray-show
-Icon=sensors-fan-symbolic
+Icon=weather-windy-symbolic
 Terminal=false
 Categories=System;Monitor;HardwareSettings;
-Keywords=fan;victus;hp;temperature;cooling;thermal;cinnamon;
+Keywords=fan;pwm;temperature;cooling;thermal;hwmon;laptop;desktop;
 StartupNotify=true

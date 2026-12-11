@@ -1,4 +1,4 @@
-"""Compact, accessible GTK3 Control Center GUI for Victus Fan Controller."""
+"""Compact, accessible GTK3 Control Center GUI for Linux Fan Controller."""
 
 from __future__ import annotations
 
@@ -30,7 +30,7 @@ from .hardware import (
 from .smart_curve import CurveDecision, SmartCurveEngine
 
 APP_CSS = b"""
-window.victus-window {
+window.fanctrl-window {
     background-color: #161920;
     color: #e6ebf5;
 }
@@ -123,6 +123,22 @@ button.mode-btn-active {
 """
 
 
+def pick_theme_icon(
+    candidates: tuple[str, ...] = (
+        "weather-windy-symbolic",
+        "speedometer-symbolic",
+        "preferences-system-symbolic",
+    )
+) -> str:
+    """Return the first available icon name in the active GTK theme."""
+    theme = Gtk.IconTheme.get_default()
+    if theme is not None:
+        for name in candidates:
+            if theme.has_icon(name):
+                return name
+    return "preferences-system-symbolic"
+
+
 def _set_a11y(widget: Gtk.Widget, name: str, desc: str = "") -> None:
     """Attach Atk accessible name and description for screen readers."""
     atk = widget.get_accessible()
@@ -146,7 +162,7 @@ class TelemetryChart(Gtk.DrawingArea):
         _set_a11y(
             self,
             "Live Thermal and Fan Chart",
-            "Displays recent CPU/GPU temperature and Fan 1/2 RPM history.",
+            "Displays recent CPU/GPU temperature and Fan RPM history.",
         )
 
     def push(
@@ -264,7 +280,12 @@ class TelemetryChart(Gtk.DrawingArea):
 
 
 class InteractiveCurveCanvas(Gtk.DrawingArea):
-    """Interactive Temperature-vs-Cooling Curve editor (drag thresholds on canvas)."""
+    """Interactive Temperature-vs-Cooling Curve editor.
+
+    Supports both:
+    - 5-point PWM % curve dragging when hwmon exposes pwm1/pwm2
+    - Tiered thermal-profile + Max Boost threshold dragging on firmware-managed laptops
+    """
 
     TEMP_MIN = 35
     TEMP_MAX = 100
@@ -272,14 +293,19 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
     def __init__(
         self,
         config: FanConfig,
+        manual_pwm_supported: bool,
         on_thresholds_dragged: Callable[[str, int], None],
+        on_pwm_point_dragged: Callable[[int, int, int], None],
     ) -> None:
         super().__init__()
         self.set_size_request(-1, 155)
         self.config = config
+        self.manual_pwm_supported = manual_pwm_supported
         self.on_thresholds_dragged = on_thresholds_dragged
+        self.on_pwm_point_dragged = on_pwm_point_dragged
         self.current_temp_c: Optional[float] = None
-        self._dragging: Optional[str] = None  # "warm" | "perf" | "boost"
+        self._dragging_tier: Optional[str] = None
+        self._dragging_pt_idx: Optional[int] = None
 
         self.add_events(
             Gdk.EventMask.BUTTON_PRESS_MASK
@@ -293,12 +319,13 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
         _set_a11y(
             self,
             "Interactive Fan Curve Graph",
-            "Drag the Balanced, Performance, or Max Boost temperature handles horizontally to tune cooling response.",
+            "Drag control points directly on the curve to tune fan speed vs temperature.",
         )
 
     def _plot_rect(self) -> tuple[float, float, float, float]:
         alloc = self.get_allocation()
-        pad_l, pad_r, pad_t, pad_b = 72.0, 18.0, 14.0, 24.0
+        pad_l = 44.0 if self.manual_pwm_supported else 72.0
+        pad_r, pad_t, pad_b = 18.0, 14.0, 24.0
         return (
             pad_l,
             pad_t,
@@ -316,9 +343,17 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
         frac = max(0.0, min(1.0, (x - pl) / pw))
         return round(self.TEMP_MIN + frac * (self.TEMP_MAX - self.TEMP_MIN))
 
+    def _y_for_pct(self, pct: float) -> float:
+        _pl, pt, _pw, ph = self._plot_rect()
+        return pt + ph * (1.0 - max(0.0, min(100.0, pct)) / 100.0)
+
+    def _pct_for_y(self, y: float) -> int:
+        _pl, pt, _pw, ph = self._plot_rect()
+        frac = 1.0 - max(0.0, min(1.0, (y - pt) / ph))
+        return round(frac * 100)
+
     def _handle_coords(self) -> list[tuple[str, float, float, str, tuple[float, float, float]]]:
         _pl, pt, _pw, ph = self._plot_rect()
-        # Y levels for Quiet/Cool (0.85), Balanced (0.60), Performance (0.35), Max Boost (0.10)
         return [
             ("warm", self._x_for_temp(self.config.warm_temp_c), pt + ph * 0.60, "Bal", (0.22, 0.74, 0.97)),
             ("perf", self._x_for_temp(self.config.perf_temp_c), pt + ph * 0.35, "Perf", (0.98, 0.65, 0.24)),
@@ -328,6 +363,19 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
     def _on_press(self, _w: Gtk.Widget, ev: Gdk.EventButton) -> bool:
         if ev.button != 1:
             return False
+        if self.manual_pwm_supported:
+            best_idx = None
+            best_dist = 18.0
+            for idx, pt in enumerate(self.config.curve_points):
+                hx = self._x_for_temp(pt["temp_c"])
+                hy = self._y_for_pct(pt["speed_pct"])
+                d = math.hypot(ev.x - hx, ev.y - hy)
+                if d < best_dist:
+                    best_dist = d
+                    best_idx = idx
+            self._dragging_pt_idx = best_idx
+            return best_idx is not None
+
         best_key = None
         best_dist = 18.0
         for key, hx, hy, _lbl, _rgb in self._handle_coords():
@@ -335,19 +383,25 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
             if d < best_dist:
                 best_dist = d
                 best_key = key
-        self._dragging = best_key
+        self._dragging_tier = best_key
         return best_key is not None
 
     def _on_release(self, _w: Gtk.Widget, _ev: Gdk.EventButton) -> bool:
-        self._dragging = None
+        self._dragging_tier = None
+        self._dragging_pt_idx = None
         return False
 
     def _on_motion(self, _w: Gtk.Widget, ev: Gdk.EventMotion) -> bool:
-        if self._dragging is None:
-            return False
-        temp = self._temp_for_x(ev.x)
-        self.on_thresholds_dragged(self._dragging, temp)
-        return True
+        if self._dragging_pt_idx is not None:
+            temp = self._temp_for_x(ev.x)
+            pct = self._pct_for_y(ev.y)
+            self.on_pwm_point_dragged(self._dragging_pt_idx, temp, pct)
+            return True
+        if self._dragging_tier is not None:
+            temp = self._temp_for_x(ev.x)
+            self.on_thresholds_dragged(self._dragging_tier, temp)
+            return True
+        return False
 
     def _on_draw(self, _widget: Gtk.Widget, ctx: cairo.Context) -> bool:
         alloc = self.get_allocation()
@@ -360,24 +414,7 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
         ctx.fill()
 
         pl, pt, pw, ph = self._plot_rect()
-        tiers = [
-            (0.85, f"Idle ({self.config.idle_profile.title()})"),
-            (0.60, "Balanced"),
-            (0.35, "Performance"),
-            (0.10, "Max 100%"),
-        ]
         ctx.set_font_size(9.5)
-        for frac, label in tiers:
-            y = pt + ph * frac
-            ctx.set_source_rgba(1, 1, 1, 0.08)
-            ctx.set_line_width(1.0)
-            ctx.move_to(pl, y)
-            ctx.line_to(pl + pw, y)
-            ctx.stroke()
-
-            ctx.set_source_rgb(0.66, 0.72, 0.82)
-            ctx.move_to(6, y + 3)
-            ctx.show_text(label)
 
         for temp in range(40, 101, 10):
             x = self._x_for_temp(temp)
@@ -389,36 +426,97 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
             ctx.move_to(x - 10, h - 6)
             ctx.show_text(f"{temp}°C")
 
-        # Stepped response curve
-        xw = self._x_for_temp(self.config.warm_temp_c)
-        xp = self._x_for_temp(self.config.perf_temp_c)
-        xb = self._x_for_temp(self.config.boost_temp_c)
-        xr = self._x_for_temp(self.config.boost_temp_c - self.config.hysteresis_c)
+        if self.manual_pwm_supported:
+            for pct in (0, 25, 50, 75, 100):
+                y = self._y_for_pct(pct)
+                ctx.set_source_rgba(1, 1, 1, 0.08)
+                ctx.move_to(pl, y)
+                ctx.line_to(pl + pw, y)
+                ctx.stroke()
+                ctx.set_source_rgb(0.66, 0.72, 0.82)
+                ctx.move_to(6, y + 3)
+                ctx.show_text(f"{pct}%")
 
-        y_idle = pt + ph * 0.85
-        y_bal = pt + ph * 0.60
-        y_perf = pt + ph * 0.35
-        y_max = pt + ph * 0.10
+            pts = sorted(self.config.curve_points, key=lambda p: p["temp_c"])
+            if pts:
+                ctx.set_source_rgb(0.35, 0.72, 0.98)
+                ctx.set_line_width(2.4)
+                ctx.move_to(pl, self._y_for_pct(pts[0]["speed_pct"]))
+                for p in pts:
+                    ctx.line_to(self._x_for_temp(p["temp_c"]), self._y_for_pct(p["speed_pct"]))
+                ctx.line_to(pl + pw, self._y_for_pct(pts[-1]["speed_pct"]))
+                ctx.stroke()
 
-        # Hysteresis release band
-        ctx.set_source_rgba(0.96, 0.34, 0.42, 0.14)
-        ctx.rectangle(xr, y_max, max(2.0, xb - xr), y_perf - y_max)
-        ctx.fill()
+                for p in pts:
+                    hx = self._x_for_temp(p["temp_c"])
+                    hy = self._y_for_pct(p["speed_pct"])
+                    ctx.set_source_rgb(0.22, 0.74, 0.97)
+                    ctx.arc(hx, hy, 6.0, 0, math.tau)
+                    ctx.fill()
+                    ctx.set_source_rgb(1, 1, 1)
+                    ctx.set_line_width(1.4)
+                    ctx.arc(hx, hy, 6.0, 0, math.tau)
+                    ctx.stroke()
+                    ctx.move_to(hx + 7, hy - 5)
+                    ctx.show_text(f"{p['temp_c']}°:{p['speed_pct']}%")
+        else:
+            tiers = [
+                (0.85, f"Idle ({self.config.idle_profile.title()})"),
+                (0.60, "Balanced"),
+                (0.35, "Performance"),
+                (0.10, "Max 100%"),
+            ]
+            for frac, label in tiers:
+                y = pt + ph * frac
+                ctx.set_source_rgba(1, 1, 1, 0.08)
+                ctx.set_line_width(1.0)
+                ctx.move_to(pl, y)
+                ctx.line_to(pl + pw, y)
+                ctx.stroke()
+                ctx.set_source_rgb(0.66, 0.72, 0.82)
+                ctx.move_to(6, y + 3)
+                ctx.show_text(label)
 
-        # Curve path
-        ctx.set_source_rgb(0.35, 0.72, 0.98)
-        ctx.set_line_width(2.4)
-        ctx.move_to(pl, y_idle)
-        ctx.line_to(xw, y_idle)
-        ctx.line_to(xw, y_bal)
-        ctx.line_to(xp, y_bal)
-        ctx.line_to(xp, y_perf)
-        ctx.line_to(xb, y_perf)
-        ctx.line_to(xb, y_max)
-        ctx.line_to(pl + pw, y_max)
-        ctx.stroke()
+            xw = self._x_for_temp(self.config.warm_temp_c)
+            xp = self._x_for_temp(self.config.perf_temp_c)
+            xb = self._x_for_temp(self.config.boost_temp_c)
+            xr = self._x_for_temp(self.config.boost_temp_c - self.config.hysteresis_c)
 
-        # Live temperature vertical marker
+            y_idle, y_bal, y_perf, y_max = (
+                pt + ph * 0.85,
+                pt + ph * 0.60,
+                pt + ph * 0.35,
+                pt + ph * 0.10,
+            )
+
+            ctx.set_source_rgba(0.96, 0.34, 0.42, 0.14)
+            ctx.rectangle(xr, y_max, max(2.0, xb - xr), y_perf - y_max)
+            ctx.fill()
+
+            ctx.set_source_rgb(0.35, 0.72, 0.98)
+            ctx.set_line_width(2.4)
+            ctx.move_to(pl, y_idle)
+            ctx.line_to(xw, y_idle)
+            ctx.line_to(xw, y_bal)
+            ctx.line_to(xp, y_bal)
+            ctx.line_to(xp, y_perf)
+            ctx.line_to(xb, y_perf)
+            ctx.line_to(xb, y_max)
+            ctx.line_to(pl + pw, y_max)
+            ctx.stroke()
+
+            for key, hx, hy, lbl, rgb in self._handle_coords():
+                val = getattr(self.config, f"{key}_temp_c")
+                ctx.set_source_rgb(*rgb)
+                ctx.arc(hx, hy, 6.5, 0, math.tau)
+                ctx.fill()
+                ctx.set_source_rgb(1, 1, 1)
+                ctx.set_line_width(1.4)
+                ctx.arc(hx, hy, 6.5, 0, math.tau)
+                ctx.stroke()
+                ctx.move_to(hx + 8, hy - 4)
+                ctx.show_text(f"{lbl} {val}°")
+
         if self.current_temp_c is not None:
             tx = self._x_for_temp(self.current_temp_c)
             ctx.save()
@@ -429,19 +527,6 @@ class InteractiveCurveCanvas(Gtk.DrawingArea):
             ctx.line_to(tx, pt + ph)
             ctx.stroke()
             ctx.restore()
-
-        # Draggable handles
-        for key, hx, hy, lbl, rgb in self._handle_coords():
-            val = getattr(self.config, f"{key}_temp_c" if key != "warm" else "warm_temp_c")
-            ctx.set_source_rgb(*rgb)
-            ctx.arc(hx, hy, 6.5, 0, math.tau)
-            ctx.fill()
-            ctx.set_source_rgb(1, 1, 1)
-            ctx.set_line_width(1.4)
-            ctx.arc(hx, hy, 6.5, 0, math.tau)
-            ctx.stroke()
-            ctx.move_to(hx + 8, hy - 4)
-            ctx.show_text(f"{lbl} {val}°")
 
         return False
 
@@ -461,13 +546,15 @@ class FanControlWindow(Gtk.Window):
         super().__init__(title=APP_NAME)
         self.set_default_size(550, 520)
         self.set_position(Gtk.WindowPosition.CENTER)
-        self.set_icon_name("sensors-fan-symbolic")
-        self.get_style_context().add_class("victus-window")
+        self.set_icon_name(pick_theme_icon())
+        self.get_style_context().add_class("fanctrl-window")
 
         self._apply_css()
 
-        self.sys_info: SystemInfo = discover_system()
         self.config: FanConfig = config or FanConfig.load()
+        self.sys_info: SystemInfo = discover_system(
+            preferred_driver=self.config.preferred_hwmon or None
+        )
         self.controller: HardwareController = controller or HardwareController()
         self.curve_engine: SmartCurveEngine = curve_engine or SmartCurveEngine()
         self.on_config_changed = on_config_changed
@@ -527,13 +614,12 @@ class FanControlWindow(Gtk.Window):
         root.set_margin_end(12)
         self.add(root)
 
-        # Header
         header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
         title_lbl = Gtk.Label(label=f"{APP_NAME} v{__version__}", xalign=0)
         title_lbl.get_style_context().add_class("header-title")
         sub_lbl = Gtk.Label(
-            label=f"{self.sys_info.product_name} · Board {self.sys_info.board_name}",
+            label=f"{self.sys_info.product_name} · Driver: {self.sys_info.fan_driver_name}",
             xalign=0,
         )
         sub_lbl.get_style_context().add_class("header-subtitle")
@@ -541,7 +627,7 @@ class FanControlWindow(Gtk.Window):
         title_box.pack_start(sub_lbl, False, False, 0)
         header.pack_start(title_box, True, True, 0)
 
-        self.power_badge = Gtk.Label(label="AC")
+        self.power_badge = Gtk.Label(label="")
         self.power_badge.get_style_context().add_class("header-subtitle")
         header.pack_end(self.power_badge, False, False, 4)
 
@@ -550,7 +636,6 @@ class FanControlWindow(Gtk.Window):
         header.pack_end(self.mode_pill, False, False, 0)
         root.pack_start(header, False, False, 0)
 
-        # Tabbed StackSwitcher for compact height
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.SLIDE_LEFT_RIGHT)
         self.stack.set_transition_duration(140)
@@ -566,21 +651,20 @@ class FanControlWindow(Gtk.Window):
         self.stack.add_titled(self._build_system_tab(), "system", "System")
         root.pack_start(self.stack, True, True, 0)
 
-        # Footer
         footer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.feedback_lbl = Gtk.Label(label="Ready (Ctrl+1/2/3 tabs · Ctrl+A/S/B modes)", xalign=0)
         self.feedback_lbl.get_style_context().add_class("metric-sub")
-        self.feedback_lbl.set_ellipsize(3)  # PANGO_ELLIPSIZE_END
+        self.feedback_lbl.set_ellipsize(3)
         footer.pack_start(self.feedback_lbl, True, True, 0)
 
         if self.embedded_in_tray:
             hide_btn = Gtk.Button(label="Hide to Tray")
-            _set_a11y(hide_btn, "Hide to Tray", "Minimize window to Cinnamon panel tray (Esc)")
+            _set_a11y(hide_btn, "Hide to Tray", "Minimize window to panel tray (Esc)")
             hide_btn.connect("clicked", lambda *_: self.hide())
             footer.pack_end(hide_btn, False, False, 0)
         else:
             tray_btn = Gtk.Button(label="Move to Tray")
-            _set_a11y(tray_btn, "Move to Tray", "Start the Cinnamon tray applet and close this standalone window")
+            _set_a11y(tray_btn, "Move to Tray", "Start system tray applet and close this standalone window")
             tray_btn.connect("clicked", self._on_launch_tray)
             footer.pack_end(tray_btn, False, False, 0)
 
@@ -600,22 +684,19 @@ class FanControlWindow(Gtk.Window):
             warn_box.pack_start(warn_lbl, True, True, 0)
             box.pack_start(warn_box, False, False, 0)
 
-        # 2x2 Telemetry Cards
         grid = Gtk.Grid(column_spacing=8, row_spacing=8, column_homogeneous=True)
-        self.lbl_fan1_val, self.lbl_fan1_sub = self._make_card(grid, 0, 0, "CPU FAN (FAN 1)")
-        self.lbl_fan2_val, self.lbl_fan2_sub = self._make_card(grid, 1, 0, "GPU FAN (FAN 2)")
+        self.lbl_fan1_val, self.lbl_fan1_sub = self._make_card(grid, 0, 0, "FAN 1")
+        self.lbl_fan2_val, self.lbl_fan2_sub = self._make_card(grid, 1, 0, "FAN 2 / AUX")
         self.lbl_cpu_val, self.lbl_cpu_sub = self._make_card(grid, 0, 1, "CPU PACKAGE")
-        self.lbl_gpu_val, self.lbl_gpu_sub = self._make_card(grid, 1, 1, "NVIDIA GPU")
+        self.lbl_gpu_val, self.lbl_gpu_sub = self._make_card(grid, 1, 1, "GPU")
         box.pack_start(grid, False, False, 0)
 
-        # Live Chart
         chart_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         chart_card.get_style_context().add_class("section-card")
         self.chart = TelemetryChart()
         chart_card.pack_start(self.chart, True, True, 0)
         box.pack_start(chart_card, True, True, 0)
 
-        # Mode & Profile Controls
         ctrl_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         ctrl_card.get_style_context().add_class("section-card")
 
@@ -637,20 +718,21 @@ class FanControlWindow(Gtk.Window):
             mode_row.pack_start(btn, True, True, 0)
         ctrl_card.pack_start(mode_row, False, False, 0)
 
-        prof_lbl = Gtk.Label(label="HP Thermal Profile", xalign=0)
-        prof_lbl.get_style_context().add_class("metric-label")
-        ctrl_card.pack_start(prof_lbl, False, False, 0)
-
-        prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
         self.profile_buttons: dict[str, Gtk.Button] = {}
-        for prof in (self.sys_info.profile_choices or ["quiet", "cool", "balanced", "performance"]):
-            btn = Gtk.Button(label=prof.capitalize())
-            btn.get_style_context().add_class("mode-btn")
-            _set_a11y(btn, f"Thermal Profile {prof}", f"Set HP firmware thermal profile to {prof}")
-            btn.connect("clicked", self._on_profile_clicked, prof)
-            self.profile_buttons[prof] = btn
-            prof_row.pack_start(btn, True, True, 0)
-        ctrl_card.pack_start(prof_row, False, False, 0)
+        if self.sys_info.profile_choices:
+            prof_lbl = Gtk.Label(label="System Thermal Profile", xalign=0)
+            prof_lbl.get_style_context().add_class("metric-label")
+            ctrl_card.pack_start(prof_lbl, False, False, 0)
+
+            prof_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6, homogeneous=True)
+            for prof in self.sys_info.profile_choices:
+                btn = Gtk.Button(label=prof.replace("-", " ").title())
+                btn.get_style_context().add_class("mode-btn")
+                _set_a11y(btn, f"Thermal Profile {prof}", f"Set firmware thermal profile to {prof}")
+                btn.connect("clicked", self._on_profile_clicked, prof)
+                self.profile_buttons[prof] = btn
+                prof_row.pack_start(btn, True, True, 0)
+            ctrl_card.pack_start(prof_row, False, False, 0)
 
         if self.sys_info.manual_pwm_supported:
             self.scale_cpu = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 5)
@@ -667,7 +749,6 @@ class FanControlWindow(Gtk.Window):
     def _build_curve_tab(self) -> Gtk.Widget:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
 
-        # Quick Cooling Presets
         preset_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         preset_card.get_style_context().add_class("section-card")
         p_lbl = Gtk.Label(label="Quick Cooling Presets (activates Smart Curve)", xalign=0)
@@ -683,13 +764,17 @@ class FanControlWindow(Gtk.Window):
         preset_card.pack_start(p_row, False, False, 0)
         box.pack_start(preset_card, False, False, 0)
 
-        # Interactive Curve Canvas
         graph_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
         graph_card.get_style_context().add_class("section-card")
         g_lbl = Gtk.Label(label="Temperature vs Cooling Curve (drag handles or edit values below)", xalign=0)
         g_lbl.get_style_context().add_class("section-title")
         graph_card.pack_start(g_lbl, False, False, 0)
-        self.curve_canvas = InteractiveCurveCanvas(self.config, self._on_curve_dragged)
+        self.curve_canvas = InteractiveCurveCanvas(
+            self.config,
+            self.sys_info.manual_pwm_supported,
+            self._on_curve_dragged,
+            self._on_pwm_point_dragged,
+        )
         graph_card.pack_start(self.curve_canvas, True, True, 0)
 
         self.smart_status_lbl = Gtk.Label(label="Smart Curve standby", xalign=0)
@@ -697,7 +782,6 @@ class FanControlWindow(Gtk.Window):
         graph_card.pack_start(self.smart_status_lbl, False, False, 0)
         box.pack_start(graph_card, True, True, 0)
 
-        # Fine-grained Spinbuttons + Combos
         tune_card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         tune_card.get_style_context().add_class("section-card")
         sgrid = Gtk.Grid(column_spacing=10, row_spacing=6)
@@ -706,7 +790,7 @@ class FanControlWindow(Gtk.Window):
         for sid, sname in (
             ("max", "Max (CPU / GPU)"),
             ("cpu", "CPU Package"),
-            ("gpu", "NVIDIA GPU"),
+            ("gpu", "GPU"),
             ("nvme", "NVMe SSD"),
         ):
             self.combo_sensor.append(sid, sname)
@@ -714,8 +798,8 @@ class FanControlWindow(Gtk.Window):
         self.combo_sensor.connect("changed", self._on_smart_setting_changed)
 
         self.combo_idle_prof = Gtk.ComboBoxText()
-        self.combo_idle_prof.append("quiet", "Quiet (Silent)")
-        self.combo_idle_prof.append("cool", "Cool (Cooler Palm Rest)")
+        self.combo_idle_prof.append("quiet", "Quiet / Low-Power")
+        self.combo_idle_prof.append("cool", "Cool (Active Airflow)")
         _set_a11y(self.combo_idle_prof, "Idle Profile", "Thermal profile used when temperature is below Balanced threshold")
         self.combo_idle_prof.connect("changed", self._on_smart_setting_changed)
 
@@ -808,10 +892,10 @@ class FanControlWindow(Gtk.Window):
         info_card.pack_start(ihdr, False, False, 0)
 
         hw_text = (
-            f"System: {self.sys_info.vendor} {self.sys_info.product_name} (Board {self.sys_info.board_name})\n"
-            f"HP hwmon: {self.sys_info.hp_hwmon_path or 'Not found'}\n"
-            f"Profiles: {', '.join(self.sys_info.profile_choices) or 'Default'}\n"
-            f"Manual PWM registers: {'Available' if self.sys_info.manual_pwm_supported else 'Firmware Auto/Max + Profiles'}\n"
+            f"System: {self.sys_info.vendor} {self.sys_info.product_name} ({self.sys_info.board_name})\n"
+            f"Fan hwmon: {self.sys_info.fan_hwmon_path or 'Not found'} (driver: {self.sys_info.fan_driver_name}, fans: {self.sys_info.fan_count})\n"
+            f"Profiles: {', '.join(self.sys_info.profile_choices) or 'None exposed'}\n"
+            f"Manual PWM registers: {'Available (0-100%)' if self.sys_info.manual_pwm_supported else 'Firmware Auto/Max + Profiles'}\n"
             f"Polkit Helper: {'Installed (/usr/local/libexec/victus-fan-ctl)' if self.sys_info.helper_installed else 'Local (pkexec prompts)'}"
         )
         hw_lbl = Gtk.Label(label=hw_text, xalign=0)
@@ -890,14 +974,24 @@ class FanControlWindow(Gtk.Window):
         """Update all UI labels and charts from a telemetry snapshot."""
         self._last_snap = snap
         f1 = f"{snap.fan1_rpm} RPM" if snap.fan1_rpm is not None else "N/A"
-        f2 = f"{snap.fan2_rpm} RPM" if snap.fan2_rpm is not None else "N/A"
+        if snap.fan2_rpm is not None:
+            f2 = f"{snap.fan2_rpm} RPM"
+        elif snap.acpi_fan_rpm is not None:
+            f2 = f"{snap.acpi_fan_rpm} RPM"
+        else:
+            f2 = "Single Fan"
         self.lbl_fan1_val.set_text(f1)
         self.lbl_fan1_sub.set_text(
             f"HW: {snap.pwm_mode.upper()}"
             + (f" ({snap.pwm1_pct}%)" if snap.pwm1_pct is not None else "")
         )
         self.lbl_fan2_val.set_text(f2)
-        self.lbl_fan2_sub.set_text(f"Profile: {snap.platform_profile.capitalize()}")
+        prof_disp = (
+            snap.platform_profile.capitalize()
+            if snap.platform_profile != "none"
+            else self.sys_info.fan_driver_name
+        )
+        self.lbl_fan2_sub.set_text(f"Profile: {prof_disp}")
 
         cpu_str = f"{snap.cpu_temp_c:.1f} °C" if snap.cpu_temp_c is not None else "N/A"
         self.lbl_cpu_val.set_text(cpu_str)
@@ -915,8 +1009,8 @@ class FanControlWindow(Gtk.Window):
                 f"Peak CPU/GPU: {max_t:.1f}°C" if max_t is not None else "Active"
             )
         else:
-            self.lbl_gpu_val.set_text("Idle")
-            self.lbl_gpu_sub.set_text("No GPU temp")
+            self.lbl_gpu_val.set_text("Idle / iGPU")
+            self.lbl_gpu_sub.set_text("No discrete GPU temp")
 
         if snap.ac_online is True:
             self.power_badge.set_text("AC Power")
@@ -937,7 +1031,8 @@ class FanControlWindow(Gtk.Window):
             self.mode_pill.set_text("MAX BOOST")
         else:
             pill_ctx.add_class("status-pill-auto")
-            self.mode_pill.set_text(f"{snap.pwm_mode.upper()} · {snap.platform_profile.upper()}")
+            prof_tag = f" · {snap.platform_profile.upper()}" if snap.platform_profile != "none" else ""
+            self.mode_pill.set_text(f"{snap.pwm_mode.upper()}{prof_tag}")
 
         if decision is not None:
             self.smart_status_lbl.set_text(f"Status: {decision.reason}")
@@ -1010,12 +1105,13 @@ class FanControlWindow(Gtk.Window):
         self.config.manual_gpu_pct = gpu_pct
         self.config.save()
         self._refresh_button_highlights()
+        prof = self.config.profile if self.sys_info.profile_choices else None
         self._apply_async(
-            lambda: self.controller.apply_state("manual", self.config.profile, cpu_pct, gpu_pct),
-            f"Manual PWM set: CPU {cpu_pct}%, GPU {gpu_pct}%",
+            lambda: self.controller.apply_state("manual", prof, cpu_pct, gpu_pct),
+            f"Manual PWM set: Fan 1 {cpu_pct}%, Fan 2 {gpu_pct}%",
         )
 
-    def _on_preset_clicked(self, _btn: Gtk.Button, preset_key: str) -> None:
+    def _on_preset_clicked(self, _btn: Optional[Gtk.Button], preset_key: str) -> None:
         self.config.apply_preset(preset_key)
         self.config.save()
         self.curve_engine.reset()
@@ -1040,6 +1136,22 @@ class FanControlWindow(Gtk.Window):
             self.on_config_changed(self.config)
         self.feedback_lbl.set_text(
             f"Curve updated: Bal {self.config.warm_temp_c}°C · Perf {self.config.perf_temp_c}°C · Max {self.config.boost_temp_c}°C"
+        )
+
+    def _on_pwm_point_dragged(self, pt_idx: int, temp: int, pct: int) -> None:
+        pts = self.config.curve_points
+        if not (0 <= pt_idx < len(pts)):
+            return
+        min_t = pts[pt_idx - 1]["temp_c"] + 2 if pt_idx > 0 else 35
+        max_t = pts[pt_idx + 1]["temp_c"] - 2 if pt_idx + 1 < len(pts) else 98
+        pts[pt_idx]["temp_c"] = max(min_t, min(max_t, temp))
+        pts[pt_idx]["speed_pct"] = max(0, min(100, pct))
+        self.config.save()
+        self.curve_canvas.queue_draw()
+        if self.on_config_changed:
+            self.on_config_changed(self.config)
+        self.feedback_lbl.set_text(
+            f"Curve point {pt_idx + 1}: {pts[pt_idx]['temp_c']}°C -> {pts[pt_idx]['speed_pct']}%"
         )
 
     def _on_smart_setting_changed(self, *_args: object) -> None:
@@ -1155,13 +1267,17 @@ class FanControlWindow(Gtk.Window):
         self._busy_poll = True
 
         def worker() -> None:
-            snap = read_telemetry(respect_gpu_sleep=self.config.respect_gpu_sleep)
+            snap = read_telemetry(
+                respect_gpu_sleep=self.config.respect_gpu_sleep,
+                preferred_driver=self.config.preferred_hwmon or None,
+            )
             decision: Optional[CurveDecision] = None
             if self.config.mode == "smart":
                 decision = self.curve_engine.evaluate(
                     snap,
                     self.config,
                     manual_pwm_supported=self.sys_info.manual_pwm_supported,
+                    available_profiles=self.sys_info.profile_choices,
                 )
                 self._apply_curve_if_needed(snap, decision)
             GLib.idle_add(self._finish_poll, snap, decision)
@@ -1173,11 +1289,12 @@ class FanControlWindow(Gtk.Window):
         self, snap: TelemetrySnapshot, decision: CurveDecision
     ) -> None:
         need_mode = snap.pwm_mode != decision.target_mode
-        need_prof = snap.platform_profile != decision.target_profile
+        has_prof = decision.target_profile != "none"
+        need_prof = has_prof and (snap.platform_profile != decision.target_profile)
         if decision.target_mode == "manual" and decision.target_pwm_pct is not None:
             self.controller.apply_state(
                 "manual",
-                decision.target_profile,
+                decision.target_profile if has_prof else None,
                 decision.target_pwm_pct,
                 decision.target_pwm_pct,
             )

@@ -3,11 +3,11 @@
  "-//freedesktop//DTD PolicyKit 1 Policy Configuration 1.0//EN"
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <policyconfig>
-  <vendor>Victus Fan Controller</vendor>
+  <vendor>Linux Fan Controller</vendor>
 
-  <action id="com.victus.fancontrol.apply">
-    <description>Control HP Victus fan mode and thermal profile</description>
-    <message>Authentication is required to change HP Victus fan settings</message>
+  <action id="com.linux.fancontrol.apply">
+    <description>Control system fan mode, PWM speed, and thermal profile</description>
+    <message>Authentication is required to change system fan settings</message>
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>

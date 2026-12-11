@@ -1,4 +1,4 @@
-"""Comprehensive unit and integration tests for Victus Fan Controller."""
+"""Comprehensive unit and integration tests for Linux Fan Controller."""
 
 from __future__ import annotations
 
@@ -18,12 +18,17 @@ from victus_fan.config import CURVE_PRESETS, FanConfig
 from victus_fan.hardware import (
     TelemetrySnapshot,
     discover_system,
+    find_best_fan_hwmon,
     find_hwmon_by_name,
     is_nvidia_gpu_sleeping,
     read_ac_online,
     read_telemetry,
 )
-from victus_fan.smart_curve import SmartCurveEngine, interpolate_curve_pct
+from victus_fan.smart_curve import (
+    SmartCurveEngine,
+    interpolate_curve_pct,
+    resolve_profile_name,
+)
 
 
 def _load_ctl_module():
@@ -73,8 +78,64 @@ class TestConfigAndPresets(unittest.TestCase):
             self.assertEqual(cfg.profile, "balanced")
 
 
-class TestHardwareDiscoveryAndGuards(unittest.TestCase):
-    def test_mock_sysfs_discovery_ac_and_telemetry(self) -> None:
+class TestUniversalHardwareDiscovery(unittest.TestCase):
+    def test_desktop_superio_preferred_over_amdgpu_and_manual_pwm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hwmon = root / "hwmon"
+            amdgpu = hwmon / "hwmon0"
+            nct = hwmon / "hwmon1"
+            k10 = hwmon / "hwmon2"
+            for d in (amdgpu, nct, k10):
+                d.mkdir(parents=True)
+
+            (amdgpu / "name").write_text("amdgpu\n", encoding="utf-8")
+            (amdgpu / "fan1_input").write_text("1200\n", encoding="utf-8")
+            (amdgpu / "pwm1").write_text("100\n", encoding="utf-8")
+            (amdgpu / "temp1_input").write_text("47000\n", encoding="utf-8")
+
+            (nct / "name").write_text("nct6775\n", encoding="utf-8")
+            (nct / "fan1_input").write_text("1450\n", encoding="utf-8")
+            (nct / "fan2_input").write_text("1100\n", encoding="utf-8")
+            (nct / "pwm1").write_text("128\n", encoding="utf-8")
+            (nct / "pwm1_enable").write_text("1\n", encoding="utf-8")
+
+            (k10 / "name").write_text("k10temp\n", encoding="utf-8")
+            (k10 / "temp1_label").write_text("Tctl\n", encoding="utf-8")
+            (k10 / "temp1_input").write_text("52500\n", encoding="utf-8")
+
+            best, drv = find_best_fan_hwmon(hwmon)
+            self.assertEqual(best, nct)
+            self.assertEqual(drv, "nct6775")
+
+            dmi = root / "dmi"
+            dmi.mkdir()
+            (dmi / "sys_vendor").write_text("Custom\n", encoding="utf-8")
+            (dmi / "product_name").write_text("Desktop Workstation\n", encoding="utf-8")
+            (dmi / "board_name").write_text("B550\n", encoding="utf-8")
+
+            choices = root / "missing_choices"
+            info = discover_system(hwmon_root=hwmon, dmi_root=dmi, profile_choices_path=choices)
+            self.assertTrue(info.manual_pwm_supported)
+            self.assertEqual(info.fan_driver_name, "nct6775")
+            self.assertEqual(info.profile_choices, [])
+
+            with mock.patch("shutil.which", return_value=None):
+                snap = read_telemetry(
+                    hwmon_root=hwmon,
+                    thermal_root=root / "thermal",
+                    profile_path=root / "missing_profile",
+                    include_gpu=True,
+                    respect_gpu_sleep=False,
+                    ps_root=root / "ps",
+                )
+            self.assertEqual(snap.fan1_rpm, 1450)
+            self.assertEqual(snap.pwm1_pct, 50)
+            self.assertEqual(snap.cpu_temp_c, 52.5)
+            self.assertEqual(snap.gpu_temp_c, 47.0)
+            self.assertEqual(snap.platform_profile, "none")
+
+    def test_laptop_sysfs_discovery_ac_and_telemetry(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             hwmon = root / "hwmon"
@@ -102,9 +163,9 @@ class TestHardwareDiscoveryAndGuards(unittest.TestCase):
 
             dmi = root / "dmi"
             dmi.mkdir()
-            (dmi / "sys_vendor").write_text("HP\n", encoding="utf-8")
-            (dmi / "product_name").write_text("Victus 15\n", encoding="utf-8")
-            (dmi / "board_name").write_text("8DCD\n", encoding="utf-8")
+            (dmi / "sys_vendor").write_text("Vendor\n", encoding="utf-8")
+            (dmi / "product_name").write_text("Laptop\n", encoding="utf-8")
+            (dmi / "board_name").write_text("Board\n", encoding="utf-8")
 
             ps = root / "power_supply" / "ADP1"
             ps.mkdir(parents=True)
@@ -120,7 +181,6 @@ class TestHardwareDiscoveryAndGuards(unittest.TestCase):
             self.assertTrue(read_ac_online(root / "power_supply"))
 
             info = discover_system(hwmon_root=hwmon, dmi_root=dmi, profile_choices_path=choices)
-            self.assertEqual(info.board_name, "8DCD")
             self.assertFalse(info.manual_pwm_supported)
             self.assertEqual(info.profile_choices, ["cool", "quiet", "balanced", "performance"])
 
@@ -174,6 +234,13 @@ class TestSmartCurveEngine(unittest.TestCase):
             ac_online=ac_online,
         )
 
+    def test_profile_resolution_across_vendors(self) -> None:
+        self.assertEqual(
+            resolve_profile_name("quiet", ["low-power", "balanced", "performance"]),
+            "low-power",
+        )
+        self.assertEqual(resolve_profile_name("balanced", []), "none")
+
     def test_boost_hysteresis_and_min_hold(self) -> None:
         cfg = FanConfig(
             mode="smart",
@@ -218,7 +285,6 @@ class TestSmartCurveEngine(unittest.TestCase):
             battery_saver_auto=True,
         )
         engine = SmartCurveEngine()
-        # On battery at 83C (boost threshold shifted +6 to 88C) -> no boost, stays balanced
         d_bat = engine.evaluate(self._snap(83.0, ac_online=False), cfg, now=10.0)
         self.assertEqual(d_bat.target_mode, "auto")
         self.assertEqual(d_bat.target_profile, "balanced")
@@ -259,14 +325,12 @@ class TestGuiAndTrayIntegration(unittest.TestCase):
                     win._on_preset_clicked(None, "gaming")
                     self.assertEqual(win.config.boost_temp_c, 75)
                 finally:
-                    # Clean up socket & timer without spawning pkexec
                     tray.config.restore_auto_on_exit = False
                     tray.quit()
 
-            # Standalone window instantiation check
-            w2 = FanControlWindow()
-            w2.update_from_snapshot(read_telemetry(include_gpu=False))
-            w2.destroy()
+                w2 = FanControlWindow()
+                w2.update_from_snapshot(read_telemetry(include_gpu=False))
+                w2.destroy()
 
 
 class TestHelperCli(unittest.TestCase):
@@ -275,33 +339,40 @@ class TestHelperCli(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             hwmon = root / "hwmon"
-            hp = hwmon / "hwmon6"
-            hp.mkdir(parents=True)
-            (hp / "name").write_text("hp\n", encoding="utf-8")
-            (hp / "pwm1_enable").write_text("2\n", encoding="utf-8")
-            (hp / "fan1_input").write_text("2600\n", encoding="utf-8")
-            (hp / "fan2_input").write_text("2400\n", encoding="utf-8")
+            think = hwmon / "hwmon3"
+            think.mkdir(parents=True)
+            (think / "name").write_text("thinkpad\n", encoding="utf-8")
+            (think / "pwm1_enable").write_text("2\n", encoding="utf-8")
+            (think / "fan1_input").write_text("2600\n", encoding="utf-8")
 
             prof = root / "profile"
             choices = root / "choices"
             prof.write_text("balanced\n", encoding="utf-8")
-            choices.write_text("cool quiet balanced performance\n", encoding="utf-8")
+            choices.write_text("low-power balanced performance\n", encoding="utf-8")
 
             with (
                 mock.patch.object(ctl, "SYS_HWMON", hwmon),
-                mock.patch.object(ctl, "WMI_PROFILE", prof),
-                mock.patch.object(ctl, "WMI_CHOICES", choices),
+                mock.patch.object(ctl, "ACPI_PROFILE", prof),
+                mock.patch.object(ctl, "ACPI_CHOICES", choices),
+                mock.patch.object(ctl, "WMI_PROFILE", root / "missing_wmi_prof"),
+                mock.patch.object(ctl, "WMI_CHOICES", root / "missing_wmi_choices"),
             ):
-                rc = ctl.main(["victus-fan-ctl", "apply", "max", "cool"])
+                rc = ctl.main(["victus-fan-ctl", "apply", "max", "low-power"])
                 self.assertEqual(rc, 0)
-                self.assertEqual((hp / "pwm1_enable").read_text(encoding="utf-8").strip(), "0")
-                self.assertEqual(prof.read_text(encoding="utf-8").strip(), "cool")
+                self.assertEqual((think / "pwm1_enable").read_text(encoding="utf-8").strip(), "0")
+                self.assertEqual(prof.read_text(encoding="utf-8").strip(), "low-power")
 
                 rc_manual = ctl.main(["victus-fan-ctl", "set-mode", "manual"])
                 self.assertEqual(rc_manual, 1)
 
                 rc_bad = ctl.main(["victus-fan-ctl", "set-profile", "turbo_bogus"])
                 self.assertEqual(rc_bad, 1)
+
+                # Also verify manual pwm1 writes on SuperIO boards
+                (think / "pwm1").write_text("128\n", encoding="utf-8")
+                rc_pwm = ctl.main(["victus-fan-ctl", "set-pwm", "180"])
+                self.assertEqual(rc_pwm, 0)
+                self.assertEqual((think / "pwm1").read_text(encoding="utf-8").strip(), "180")
 
 
 if __name__ == "__main__":

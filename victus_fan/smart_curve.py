@@ -13,7 +13,7 @@ from .hardware import TelemetrySnapshot
 @dataclass
 class CurveDecision:
     target_mode: str  # "auto" | "max" | "manual"
-    target_profile: str  # "quiet" | "cool" | "balanced" | "performance"
+    target_profile: str  # firmware profile name or "none"
     target_pwm_pct: Optional[int]
     active_temp_c: Optional[float]
     boost_active: bool
@@ -39,6 +39,28 @@ def interpolate_curve_pct(temp_c: float, points: list[dict[str, int]]) -> int:
             ratio = (temp_c - t0) / (t1 - t0)
             return max(0, min(100, round(s0 + ratio * (s1 - s0))))
     return int(ordered[-1]["speed_pct"])
+
+
+def resolve_profile_name(desired: str, available_profiles: Optional[list[str]]) -> str:
+    """Map a logical tier ('quiet'/'cool'/'balanced'/'performance') to firmware choices."""
+    if available_profiles is None:
+        return desired
+    if not available_profiles:
+        return "none"
+    if desired in available_profiles:
+        return desired
+
+    fallbacks = {
+        "quiet": ("low-power", "cool", "balanced"),
+        "cool": ("quiet", "low-power", "balanced"),
+        "low-power": ("quiet", "cool", "balanced"),
+        "balanced": ("balanced-performance", "quiet", "cool", "performance"),
+        "performance": ("balanced-performance", "balanced"),
+    }
+    for cand in fallbacks.get(desired, ()):
+        if cand in available_profiles:
+            return cand
+    return available_profiles[0]
 
 
 class SmartCurveEngine:
@@ -83,6 +105,7 @@ class SmartCurveEngine:
         config: FanConfig,
         manual_pwm_supported: bool = False,
         now: Optional[float] = None,
+        available_profiles: Optional[list[str]] = None,
     ) -> CurveDecision:
         """Evaluate current temperatures and return the desired hardware state."""
         ts = time.monotonic() if now is None else now
@@ -91,7 +114,7 @@ class SmartCurveEngine:
         if temp is None:
             return CurveDecision(
                 target_mode="auto",
-                target_profile="balanced",
+                target_profile=resolve_profile_name("balanced", available_profiles),
                 target_pwm_pct=None,
                 active_temp_c=None,
                 boost_active=False,
@@ -103,8 +126,9 @@ class SmartCurveEngine:
             min(94, config.boost_temp_c + 6) if on_battery else config.boost_temp_c
         )
 
-        profile = self._choose_profile(temp, config, on_battery=on_battery)
-        self.last_profile = profile
+        logical_profile = self._choose_profile(temp, config, on_battery=on_battery)
+        self.last_profile = logical_profile
+        profile = resolve_profile_name(logical_profile, available_profiles)
 
         if manual_pwm_supported:
             pct = interpolate_curve_pct(temp, config.curve_points)
@@ -114,13 +138,14 @@ class SmartCurveEngine:
                 pct = self.last_pwm_pct
             self.last_pwm_pct = pct
             boost = temp >= boost_thresh
+            prof_txt = f" ({profile})" if profile != "none" else ""
             return CurveDecision(
                 target_mode="max" if boost else "manual",
                 target_profile=profile,
                 target_pwm_pct=100 if boost else pct,
                 active_temp_c=temp,
                 boost_active=boost,
-                reason=f"{temp:.1f}°C -> Manual {pct}% ({profile})",
+                reason=f"{temp:.1f}°C -> Manual {pct}%{prof_txt}",
             )
 
         release_temp = boost_thresh - config.hysteresis_c
@@ -131,14 +156,16 @@ class SmartCurveEngine:
                 reason = f"{temp:.1f}°C >= {boost_thresh}°C: Max Boost engaged"
             else:
                 pwr = " [Battery Saver]" if on_battery else ""
-                reason = f"{temp:.1f}°C < {boost_thresh}°C: Auto ({profile}){pwr}"
+                prof_txt = f" ({profile})" if profile != "none" else ""
+                reason = f"{temp:.1f}°C < {boost_thresh}°C: Auto{prof_txt}{pwr}"
         else:
             held_for = ts - self.boost_started_at
             if temp <= release_temp and held_for >= config.min_hold_secs:
                 self.boost_active = False
+                prof_txt = f" ({profile})" if profile != "none" else ""
                 reason = (
                     f"{temp:.1f}°C <= {release_temp}°C after {int(held_for)}s: "
-                    f"Auto ({profile})"
+                    f"Auto{prof_txt}"
                 )
             else:
                 remaining = max(0, int(config.min_hold_secs - held_for))
@@ -149,9 +176,10 @@ class SmartCurveEngine:
                 else:
                     reason = f"Max Boost holding ({remaining}s min hold left)"
 
+        boost_profile = resolve_profile_name("performance", available_profiles)
         return CurveDecision(
             target_mode="max" if self.boost_active else "auto",
-            target_profile="performance" if self.boost_active else profile,
+            target_profile=boost_profile if self.boost_active else profile,
             target_pwm_pct=None,
             active_temp_c=temp,
             boost_active=self.boost_active,

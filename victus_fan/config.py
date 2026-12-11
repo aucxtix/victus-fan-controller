@@ -1,13 +1,15 @@
-"""Configuration persistence and cooling presets for Victus Fan Controller."""
+"""Configuration persistence and cooling presets for Linux Fan Controller."""
 
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 CONFIG_DIR = Path.home() / ".config" / "victus-fan-controller"
 CONFIG_FILE = CONFIG_DIR / "config.json"
+PROFILE_RE = re.compile(r"^[a-z0-9-]+$")
 
 DEFAULT_CURVE_POINTS = [
     {"temp_c": 45, "speed_pct": 25},
@@ -62,9 +64,10 @@ class FanConfig:
     """User preferences for fan control and smart curve."""
 
     mode: str = "auto"  # "auto" | "max" | "manual" | "smart"
-    profile: str = "balanced"  # "quiet" | "cool" | "balanced" | "performance"
-    idle_profile: str = "quiet"  # "quiet" | "cool"
+    profile: str = "balanced"
+    idle_profile: str = "quiet"  # "quiet" | "cool" | "low-power"
     sensor_source: str = "max"  # "max" | "cpu" | "gpu" | "nvme"
+    preferred_hwmon: str = ""
     boost_temp_c: int = 82
     hysteresis_c: int = 8
     warm_temp_c: int = 60
@@ -134,9 +137,9 @@ class FanConfig:
         """Ensure numeric parameters remain within safe operating ranges."""
         if self.mode not in {"auto", "max", "manual", "smart"}:
             self.mode = "auto"
-        if self.profile not in {"quiet", "cool", "balanced", "performance"}:
+        if not PROFILE_RE.match(self.profile):
             self.profile = "balanced"
-        if self.idle_profile not in {"quiet", "cool"}:
+        if self.idle_profile not in {"quiet", "cool", "low-power"}:
             self.idle_profile = "quiet"
         if self.sensor_source not in {"max", "cpu", "gpu", "nvme"}:
             self.sensor_source = "max"

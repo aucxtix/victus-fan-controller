@@ -1,51 +1,100 @@
 #!/usr/bin/env python3
-"""Privileged sysfs helper for Victus Fan Controller.
+"""Privileged sysfs helper for Linux Fan Controller.
 
-Strictly validates all inputs and writes only to hp-wmi hwmon and
-platform_profile sysfs attributes. Intended to be invoked via pkexec.
+Strictly validates all inputs and writes only to discovered hwmon fan/PWM
+nodes and ACPI/vendor platform_profile attributes. Intended for pkexec.
 """
 
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 from typing import Optional
 
 SYS_HWMON = Path("/sys/class/hwmon")
-WMI_PROFILE = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/profile")
-WMI_CHOICES = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/choices")
 ACPI_PROFILE = Path("/sys/firmware/acpi/platform_profile")
 ACPI_CHOICES = Path("/sys/firmware/acpi/platform_profile_choices")
+SYS_PLATFORM_DIR = Path("/sys/devices/platform")
+# Kept for test compatibility / explicit vendor fallback
+WMI_PROFILE = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/profile")
+WMI_CHOICES = Path("/sys/devices/platform/hp-wmi/platform-profile/platform-profile-0/choices")
 
 MODE_MAP = {"max": "0", "manual": "1", "auto": "2"}
-VALID_PROFILES = {"quiet", "cool", "balanced", "performance"}
+PROFILE_RE = re.compile(r"^[a-z0-9-]+$")
+PREFERRED_FAN_DRIVERS = (
+    "hp",
+    "thinkpad",
+    "dell_smm",
+    "asus",
+    "asus_ec_sensors",
+    "asus-ec-sensors",
+    "acer",
+    "legion",
+    "ideapad",
+    "msi_ec",
+    "corsaircpro",
+    "aquacomputer_d5next",
+)
+GPU_HWMON_DRIVERS = {"amdgpu", "nouveau", "radeon", "xe", "i915"}
 
 
-def find_hp_hwmon() -> Optional[Path]:
+def find_fan_hwmon() -> Optional[Path]:
     if not SYS_HWMON.exists():
         return None
+    candidates: list[tuple[int, Path]] = []
     for entry in sorted(SYS_HWMON.iterdir()):
-        name_file = entry / "name"
         try:
-            if name_file.read_text(encoding="utf-8").strip() == "hp":
-                return entry
+            name = (entry / "name").read_text(encoding="utf-8").strip()
         except OSError:
+            name = entry.name
+        has_fan = any(entry.glob("fan*_input"))
+        has_pwm = (entry / "pwm1").exists()
+        has_enable = (entry / "pwm1_enable").exists()
+        if not (has_fan or has_pwm or has_enable):
             continue
-    return None
+        score = 0
+        if name in PREFERRED_FAN_DRIVERS:
+            score += 200
+        if name in GPU_HWMON_DRIVERS:
+            score -= 100
+        if name == "acpi_fan":
+            score -= 50
+        if has_pwm:
+            score += 80
+        if has_enable:
+            score += 50
+        if has_fan:
+            score += 30
+        candidates.append((score, entry))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda c: c[0], reverse=True)
+    return candidates[0][1]
 
 
-def get_profile_paths() -> tuple[Path, Path]:
+def get_profile_paths() -> tuple[Optional[Path], Optional[Path]]:
+    if WMI_PROFILE.exists() and WMI_CHOICES.exists() and not ACPI_PROFILE.exists():
+        return WMI_PROFILE, WMI_CHOICES
+    if ACPI_PROFILE.exists() and ACPI_CHOICES.exists():
+        return ACPI_PROFILE, ACPI_CHOICES
     if WMI_PROFILE.exists() and WMI_CHOICES.exists():
         return WMI_PROFILE, WMI_CHOICES
-    return ACPI_PROFILE, ACPI_CHOICES
+    if SYS_PLATFORM_DIR.exists():
+        for prof in sorted(SYS_PLATFORM_DIR.glob("*/platform-profile/*/profile")):
+            choices = prof.parent / "choices"
+            if choices.exists():
+                return prof, choices
+    return None, None
 
 
 def read_status() -> int:
-    hw = find_hp_hwmon()
+    hw = find_fan_hwmon()
     prof_path, choices_path = get_profile_paths()
     data = {
         "hwmon": str(hw) if hw else None,
+        "driver": None,
         "pwm1_enable": None,
         "fan1_rpm": None,
         "fan2_rpm": None,
@@ -54,19 +103,25 @@ def read_status() -> int:
         "choices": [],
     }
     if hw:
+        try:
+            data["driver"] = (hw / "name").read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
         for key, fname in (("pwm1_enable", "pwm1_enable"), ("fan1_rpm", "fan1_input"), ("fan2_rpm", "fan2_input")):
             try:
                 data[key] = int((hw / fname).read_text(encoding="utf-8").strip())
             except (OSError, ValueError):
                 pass
-    try:
-        data["profile"] = prof_path.read_text(encoding="utf-8").strip()
-    except OSError:
-        pass
-    try:
-        data["choices"] = choices_path.read_text(encoding="utf-8").strip().split()
-    except OSError:
-        pass
+    if prof_path:
+        try:
+            data["profile"] = prof_path.read_text(encoding="utf-8").strip()
+        except OSError:
+            pass
+    if choices_path:
+        try:
+            data["choices"] = choices_path.read_text(encoding="utf-8").strip().split()
+        except OSError:
+            pass
     print(json.dumps(data))
     return 0
 
@@ -74,42 +129,71 @@ def read_status() -> int:
 def set_mode(mode: str) -> None:
     if mode not in MODE_MAP:
         raise ValueError(f"Unsupported fan mode '{mode}'. Choose from: auto, max, manual.")
-    hw = find_hp_hwmon()
-    if not hw or not (hw / "pwm1_enable").exists():
-        raise RuntimeError("HP WMI hwmon fan interface not found.")
+    hw = find_fan_hwmon()
+    if not hw or not ((hw / "pwm1_enable").exists() or (hw / "pwm1").exists()):
+        raise RuntimeError("No controllable hwmon fan interface found.")
     if mode == "manual" and not (hw / "pwm1").exists():
         raise RuntimeError(
-            "Manual RPM PWM registers (pwm1/pwm2) are not exposed by hp-wmi on this board. "
+            "Manual PWM registers (pwm1/pwm2) are not exposed by this system's hwmon driver. "
             "Use Smart Curve, Auto, or Max Boost instead."
         )
-    (hw / "pwm1_enable").write_text(MODE_MAP[mode] + "\n", encoding="utf-8")
+
+    enable_file = hw / "pwm1_enable"
+    if mode == "max":
+        try:
+            if enable_file.exists():
+                enable_file.write_text("0\n", encoding="utf-8")
+                return
+        except OSError:
+            pass
+        if (hw / "pwm1").exists():
+            if enable_file.exists():
+                enable_file.write_text("1\n", encoding="utf-8")
+            (hw / "pwm1").write_text("255\n", encoding="utf-8")
+            if (hw / "pwm2").exists():
+                (hw / "pwm2").write_text("255\n", encoding="utf-8")
+            return
+        raise RuntimeError("Unable to engage max fan speed on this hardware.")
+
+    if mode == "auto":
+        if not enable_file.exists():
+            raise RuntimeError("pwm1_enable not present on this hwmon device.")
+        try:
+            enable_file.write_text("2\n", encoding="utf-8")
+        except OSError:
+            # Some SuperIO drivers (e.g. nct6775) use 5 for SmartFan auto mode
+            enable_file.write_text("5\n", encoding="utf-8")
+        return
+
+    enable_file.write_text(MODE_MAP[mode] + "\n", encoding="utf-8")
 
 
 def set_pwm(cpu_pwm_str: str, gpu_pwm_str: Optional[str] = None) -> None:
-    hw = find_hp_hwmon()
+    hw = find_fan_hwmon()
     if not hw or not (hw / "pwm1").exists():
-        raise RuntimeError("Manual PWM registers (pwm1/pwm2) are not supported on this board.")
+        raise RuntimeError("Manual PWM registers (pwm1/pwm2) are not supported on this device.")
     cpu_pwm = int(cpu_pwm_str)
     gpu_pwm = int(gpu_pwm_str) if gpu_pwm_str is not None else cpu_pwm
     if not (0 <= cpu_pwm <= 255 and 0 <= gpu_pwm <= 255):
         raise ValueError("PWM values must be integers in 0..255.")
-    (hw / "pwm1_enable").write_text("1\n", encoding="utf-8")
+    if (hw / "pwm1_enable").exists():
+        (hw / "pwm1_enable").write_text("1\n", encoding="utf-8")
     (hw / "pwm1").write_text(f"{cpu_pwm}\n", encoding="utf-8")
     if (hw / "pwm2").exists():
         (hw / "pwm2").write_text(f"{gpu_pwm}\n", encoding="utf-8")
 
 
 def set_profile(profile: str) -> None:
-    if profile not in VALID_PROFILES:
+    if not PROFILE_RE.match(profile):
         raise ValueError(f"Unsupported profile '{profile}'.")
     prof_path, choices_path = get_profile_paths()
-    if not prof_path.exists():
+    if not prof_path or not prof_path.exists():
         raise RuntimeError("Platform profile sysfs interface not found.")
     try:
-        choices = set(choices_path.read_text(encoding="utf-8").strip().split())
+        choices = set(choices_path.read_text(encoding="utf-8").strip().split()) if choices_path else set()
     except OSError:
-        choices = VALID_PROFILES
-    if profile not in choices:
+        choices = set()
+    if choices and profile not in choices:
         raise ValueError(f"Profile '{profile}' is not supported by firmware ({sorted(choices)}).")
     prof_path.write_text(profile + "\n", encoding="utf-8")
 
