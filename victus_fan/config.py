@@ -18,6 +18,46 @@ DEFAULT_CURVE_POINTS = [
 ]
 
 CURVE_PRESETS: dict[str, dict[str, object]] = {
+    "silent": {
+        "label": "Silent",
+        "idle_profile": "quiet",
+        "warm_temp_c": 66,
+        "perf_temp_c": 78,
+        "boost_temp_c": 88,
+        "hysteresis_c": 8,
+        "min_hold_secs": 15,
+    },
+    "cool_desk": {
+        "label": "Cool Desk",
+        "idle_profile": "cool",
+        "warm_temp_c": 54,
+        "perf_temp_c": 68,
+        "boost_temp_c": 78,
+        "hysteresis_c": 8,
+        "min_hold_secs": 20,
+    },
+    "balanced": {
+        "label": "Balanced",
+        "idle_profile": "quiet",
+        "warm_temp_c": 60,
+        "perf_temp_c": 72,
+        "boost_temp_c": 82,
+        "hysteresis_c": 8,
+        "min_hold_secs": 20,
+    },
+    "gaming": {
+        "label": "Gaming",
+        "idle_profile": "cool",
+        "warm_temp_c": 50,
+        "perf_temp_c": 62,
+        "boost_temp_c": 75,
+        "hysteresis_c": 10,
+        "min_hold_secs": 25,
+    },
+}
+
+
+@dataclass
 class FanConfig:
     """User preferences for fan control and smart curve."""
 
@@ -44,6 +84,19 @@ class FanConfig:
     def apply_preset(self, preset_key: str) -> None:
         """Apply one of the named cooling curve presets."""
         preset = CURVE_PRESETS.get(preset_key)
+        if not preset:
+            return
+        self.mode = "smart"
+        self.idle_profile = str(preset["idle_profile"])
+        self.warm_temp_c = int(preset["warm_temp_c"])  # type: ignore[arg-type]
+        self.perf_temp_c = int(preset["perf_temp_c"])  # type: ignore[arg-type]
+        self.boost_temp_c = int(preset["boost_temp_c"])  # type: ignore[arg-type]
+        self.hysteresis_c = int(preset["hysteresis_c"])  # type: ignore[arg-type]
+        self.min_hold_secs = int(preset["min_hold_secs"])  # type: ignore[arg-type]
+        self.clamp()
+
+    @classmethod
+    def load(cls, path: Path | None = None) -> "FanConfig":
         """Load config from disk, returning defaults on missing or invalid file."""
         target = CONFIG_FILE if path is None else path
         if not target.exists():
