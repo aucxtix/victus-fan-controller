@@ -1,0 +1,11 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=Victus Fan Controller Tray
+Comment=Background Cinnamon tray applet and Smart Curve fan controller
+Exec=/usr/local/bin/victus-fan-tray
+Icon=sensors-fan-symbolic
+Terminal=false
+Categories=System;Monitor;
+X-GNOME-Autostart-enabled=true
+StartupNotify=false
