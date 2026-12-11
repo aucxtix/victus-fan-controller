@@ -384,3 +384,90 @@ def read_telemetry(
     )
 
 
+class HardwareController:
+    """Executes fan mode and thermal profile changes safely."""
+
+    def __init__(self) -> None:
+        self.helper_path = INSTALLED_HELPER if INSTALLED_HELPER.exists() else LOCAL_HELPER
+
+    def _run_helper(self, args: list[str]) -> tuple[bool, str]:
+        if not self.helper_path.exists():
+            return False, f"Helper script not found at {self.helper_path}"
+
+        if os.geteuid() == 0:
+            cmd = [str(self.helper_path), *args]
+        else:
+            pkexec = shutil.which("pkexec")
+            if not pkexec:
+                return False, "pkexec is not available for privileged sysfs writes"
+            cmd = [pkexec, str(self.helper_path), *args]
+
+        try:
+            res = subprocess.run(
+                cmd,
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return False, str(exc)
+
+        if res.returncode == 0:
+            return True, res.stdout.strip() or "OK"
+        err = res.stderr.strip() or res.stdout.strip() or f"Exited with code {res.returncode}"
+        return False, err
+
+    def set_fan_mode(self, mode: str) -> tuple[bool, str]:
+        if mode not in NAME_TO_PWM_MODE:
+            return False, f"Invalid fan mode: {mode}"
+        return self._run_helper(["set-mode", mode])
+
+    def set_manual_pwm(self, cpu_pct: int, gpu_pct: int) -> tuple[bool, str]:
+        cpu_pwm = max(0, min(255, round(cpu_pct * 255 / 100)))
+        gpu_pwm = max(0, min(255, round(gpu_pct * 255 / 100)))
+        return self._run_helper(["set-pwm", str(cpu_pwm), str(gpu_pwm)])
+
+    def set_platform_profile(self, profile: str) -> tuple[bool, str]:
+        if profile not in VALID_PROFILES:
+            return False, f"Invalid profile: {profile}"
+
+        ppctl = shutil.which("powerprofilesctl")
+        pp_map = {
+            "quiet": "power-saver",
+            "balanced": "balanced",
+            "performance": "performance",
+        }
+        if ppctl and profile in pp_map:
+            try:
+                res = subprocess.run(
+                    [ppctl, "set", pp_map[profile]],
+                    capture_output=True,
+                    text=True,
+                    timeout=5,
+                    check=False,
+                )
+                if res.returncode == 0:
+                    return True, f"Profile set to {profile}"
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+        return self._run_helper(["set-profile", profile])
+
+    def apply_state(
+        self,
+        mode: str,
+        profile: str,
+        cpu_pct: Optional[int] = None,
+        gpu_pct: Optional[int] = None,
+    ) -> tuple[bool, str]:
+        if mode not in NAME_TO_PWM_MODE:
+            return False, f"Invalid fan mode: {mode}"
+        if profile not in VALID_PROFILES:
+            return False, f"Invalid profile: {profile}"
+        args = ["apply", mode, profile]
+        if mode == "manual" and cpu_pct is not None and gpu_pct is not None:
+            cpu_pwm = max(0, min(255, round(cpu_pct * 255 / 100)))
+            gpu_pwm = max(0, min(255, round(gpu_pct * 255 / 100)))
+            args.extend([str(cpu_pwm), str(gpu_pwm)])
+        return self._run_helper(args)
