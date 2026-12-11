@@ -263,3 +263,186 @@ class TelemetryChart(Gtk.DrawingArea):
         return False
 
 
+class InteractiveCurveCanvas(Gtk.DrawingArea):
+    """Interactive Temperature-vs-Cooling Curve editor (drag thresholds on canvas)."""
+
+    TEMP_MIN = 35
+    TEMP_MAX = 100
+
+    def __init__(
+        self,
+        config: FanConfig,
+        on_thresholds_dragged: Callable[[str, int], None],
+    ) -> None:
+        super().__init__()
+        self.set_size_request(-1, 155)
+        self.config = config
+        self.on_thresholds_dragged = on_thresholds_dragged
+        self.current_temp_c: Optional[float] = None
+        self._dragging: Optional[str] = None  # "warm" | "perf" | "boost"
+
+        self.add_events(
+            Gdk.EventMask.BUTTON_PRESS_MASK
+            | Gdk.EventMask.BUTTON_RELEASE_MASK
+            | Gdk.EventMask.POINTER_MOTION_MASK
+        )
+        self.connect("draw", self._on_draw)
+        self.connect("button-press-event", self._on_press)
+        self.connect("button-release-event", self._on_release)
+        self.connect("motion-notify-event", self._on_motion)
+        _set_a11y(
+            self,
+            "Interactive Fan Curve Graph",
+            "Drag the Balanced, Performance, or Max Boost temperature handles horizontally to tune cooling response.",
+        )
+
+    def _plot_rect(self) -> tuple[float, float, float, float]:
+        alloc = self.get_allocation()
+        pad_l, pad_r, pad_t, pad_b = 72.0, 18.0, 14.0, 24.0
+        return (
+            pad_l,
+            pad_t,
+            max(20.0, alloc.width - pad_l - pad_r),
+            max(20.0, alloc.height - pad_t - pad_b),
+        )
+
+    def _x_for_temp(self, temp: float) -> float:
+        pl, _pt, pw, _ph = self._plot_rect()
+        frac = (temp - self.TEMP_MIN) / (self.TEMP_MAX - self.TEMP_MIN)
+        return pl + max(0.0, min(1.0, frac)) * pw
+
+    def _temp_for_x(self, x: float) -> int:
+        pl, _pt, pw, _ph = self._plot_rect()
+        frac = max(0.0, min(1.0, (x - pl) / pw))
+        return round(self.TEMP_MIN + frac * (self.TEMP_MAX - self.TEMP_MIN))
+
+    def _handle_coords(self) -> list[tuple[str, float, float, str, tuple[float, float, float]]]:
+        _pl, pt, _pw, ph = self._plot_rect()
+        # Y levels for Quiet/Cool (0.85), Balanced (0.60), Performance (0.35), Max Boost (0.10)
+        return [
+            ("warm", self._x_for_temp(self.config.warm_temp_c), pt + ph * 0.60, "Bal", (0.22, 0.74, 0.97)),
+            ("perf", self._x_for_temp(self.config.perf_temp_c), pt + ph * 0.35, "Perf", (0.98, 0.65, 0.24)),
+            ("boost", self._x_for_temp(self.config.boost_temp_c), pt + ph * 0.10, "Max", (0.96, 0.34, 0.42)),
+        ]
+
+    def _on_press(self, _w: Gtk.Widget, ev: Gdk.EventButton) -> bool:
+        if ev.button != 1:
+            return False
+        best_key = None
+        best_dist = 18.0
+        for key, hx, hy, _lbl, _rgb in self._handle_coords():
+            d = math.hypot(ev.x - hx, ev.y - hy)
+            if d < best_dist:
+                best_dist = d
+                best_key = key
+        self._dragging = best_key
+        return best_key is not None
+
+    def _on_release(self, _w: Gtk.Widget, _ev: Gdk.EventButton) -> bool:
+        self._dragging = None
+        return False
+
+    def _on_motion(self, _w: Gtk.Widget, ev: Gdk.EventMotion) -> bool:
+        if self._dragging is None:
+            return False
+        temp = self._temp_for_x(ev.x)
+        self.on_thresholds_dragged(self._dragging, temp)
+        return True
+
+    def _on_draw(self, _widget: Gtk.Widget, ctx: cairo.Context) -> bool:
+        alloc = self.get_allocation()
+        w, h = alloc.width, alloc.height
+        if w < 60 or h < 60:
+            return False
+
+        ctx.set_source_rgb(0.09, 0.11, 0.14)
+        ctx.rectangle(0, 0, w, h)
+        ctx.fill()
+
+        pl, pt, pw, ph = self._plot_rect()
+        tiers = [
+            (0.85, f"Idle ({self.config.idle_profile.title()})"),
+            (0.60, "Balanced"),
+            (0.35, "Performance"),
+            (0.10, "Max 100%"),
+        ]
+        ctx.set_font_size(9.5)
+        for frac, label in tiers:
+            y = pt + ph * frac
+            ctx.set_source_rgba(1, 1, 1, 0.08)
+            ctx.set_line_width(1.0)
+            ctx.move_to(pl, y)
+            ctx.line_to(pl + pw, y)
+            ctx.stroke()
+
+            ctx.set_source_rgb(0.66, 0.72, 0.82)
+            ctx.move_to(6, y + 3)
+            ctx.show_text(label)
+
+        for temp in range(40, 101, 10):
+            x = self._x_for_temp(temp)
+            ctx.set_source_rgba(1, 1, 1, 0.06)
+            ctx.move_to(x, pt)
+            ctx.line_to(x, pt + ph)
+            ctx.stroke()
+            ctx.set_source_rgb(0.58, 0.64, 0.74)
+            ctx.move_to(x - 10, h - 6)
+            ctx.show_text(f"{temp}°C")
+
+        # Stepped response curve
+        xw = self._x_for_temp(self.config.warm_temp_c)
+        xp = self._x_for_temp(self.config.perf_temp_c)
+        xb = self._x_for_temp(self.config.boost_temp_c)
+        xr = self._x_for_temp(self.config.boost_temp_c - self.config.hysteresis_c)
+
+        y_idle = pt + ph * 0.85
+        y_bal = pt + ph * 0.60
+        y_perf = pt + ph * 0.35
+        y_max = pt + ph * 0.10
+
+        # Hysteresis release band
+        ctx.set_source_rgba(0.96, 0.34, 0.42, 0.14)
+        ctx.rectangle(xr, y_max, max(2.0, xb - xr), y_perf - y_max)
+        ctx.fill()
+
+        # Curve path
+        ctx.set_source_rgb(0.35, 0.72, 0.98)
+        ctx.set_line_width(2.4)
+        ctx.move_to(pl, y_idle)
+        ctx.line_to(xw, y_idle)
+        ctx.line_to(xw, y_bal)
+        ctx.line_to(xp, y_bal)
+        ctx.line_to(xp, y_perf)
+        ctx.line_to(xb, y_perf)
+        ctx.line_to(xb, y_max)
+        ctx.line_to(pl + pw, y_max)
+        ctx.stroke()
+
+        # Live temperature vertical marker
+        if self.current_temp_c is not None:
+            tx = self._x_for_temp(self.current_temp_c)
+            ctx.save()
+            ctx.set_dash([3.0, 3.0])
+            ctx.set_source_rgba(0.45, 0.95, 0.65, 0.85)
+            ctx.set_line_width(1.4)
+            ctx.move_to(tx, pt)
+            ctx.line_to(tx, pt + ph)
+            ctx.stroke()
+            ctx.restore()
+
+        # Draggable handles
+        for key, hx, hy, lbl, rgb in self._handle_coords():
+            val = getattr(self.config, f"{key}_temp_c" if key != "warm" else "warm_temp_c")
+            ctx.set_source_rgb(*rgb)
+            ctx.arc(hx, hy, 6.5, 0, math.tau)
+            ctx.fill()
+            ctx.set_source_rgb(1, 1, 1)
+            ctx.set_line_width(1.4)
+            ctx.arc(hx, hy, 6.5, 0, math.tau)
+            ctx.stroke()
+            ctx.move_to(hx + 8, hy - 4)
+            ctx.show_text(f"{lbl} {val}°")
+
+        return False
+
+
