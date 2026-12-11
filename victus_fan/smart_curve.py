@@ -158,3 +158,23 @@ class SmartCurveEngine:
             reason=reason,
         )
 
+    def _choose_profile(
+        self, temp: float, config: FanConfig, on_battery: bool
+    ) -> str:
+        idle = "quiet" if on_battery else config.idle_profile
+        warm = float(config.warm_temp_c + (5 if on_battery else 0))
+        perf = float(config.perf_temp_c + (5 if on_battery else 0))
+        hyst = self.PROFILE_HYSTERESIS_C
+
+        if not on_battery:
+            if temp >= perf:
+                return "performance"
+            if self.last_profile == "performance" and temp > (perf - hyst):
+                return "performance"
+
+        if temp >= warm:
+            return "balanced"
+        if self.last_profile == "balanced" and temp > (warm - hyst):
+            return "balanced"
+
+        return idle
